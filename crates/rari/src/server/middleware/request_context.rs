@@ -18,6 +18,7 @@ use tokio::sync::Mutex as TokioMutex;
 use uuid::Uuid;
 
 use crate::server::{
+    config::{CACHE_LAYER_FETCH, Config},
     host::utils::{client::get_http_client, http},
     middleware::request::X_RARI_CSP_NONCE,
 };
@@ -101,12 +102,12 @@ type InFlightFetches =
 
 pub struct GlobalFetchCache {
     state: Mutex<FetchLruState>,
-    max_bytes: usize,
 }
 
 struct FetchLruState {
     lru: LruCache<FetchCacheKey, CachedFetchResult>,
     bytes: usize,
+    max_bytes: usize,
 }
 
 static GLOBAL_FETCH_CACHE: OnceLock<Arc<GlobalFetchCache>> = OnceLock::new();
@@ -121,36 +122,95 @@ fn fetch_cache_capacity(max_entries: usize) -> NonZeroUsize {
     NonZeroUsize::new(max_entries.max(1)).expect("fetch cache capacity is always non-zero")
 }
 
-/// Install the process-wide fetch LRU from `cache.layers.fetch`.
-/// Must run once at server boot before any `RequestContext` is created.
-///
-/// # Errors
-/// Returns an error if the fetch cache was already initialized, so configured
-/// `max_entries` / `max_bytes` are never silently ignored.
-pub fn init_global_fetch_cache(max_entries: usize, max_bytes: usize) -> Result<(), RariError> {
-    let cache = Arc::new(GlobalFetchCache {
-        state: Mutex::new(FetchLruState {
-            lru: LruCache::new(fetch_cache_capacity(max_entries)),
-            bytes: 0,
-        }),
-        max_bytes,
-    });
-    GLOBAL_FETCH_CACHE.set(cache).map_err(|_| {
-        RariError::configuration(
-            "fetch cache already initialized before server startup; configured cache.layers.fetch limits were not applied"
-                .to_string(),
-        )
-    })
+impl FetchLruState {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        let capacity = fetch_cache_capacity(max_entries);
+        Self { lru: LruCache::new(capacity), bytes: 0, max_bytes }
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        let Some((_, evicted)) = self.lru.pop_lru() else {
+            return false;
+        };
+        self.bytes = self.bytes.saturating_sub(evicted.body.len());
+        true
+    }
+
+    fn evict_to_capacity(&mut self, capacity: NonZeroUsize) {
+        while self.lru.len() > capacity.get() {
+            if !self.evict_oldest() {
+                break;
+            }
+        }
+    }
+
+    fn evict_over_bytes(&mut self) {
+        while self.max_bytes > 0 && self.bytes > self.max_bytes {
+            if !self.evict_oldest() {
+                break;
+            }
+        }
+    }
+
+    fn set_limits(&mut self, max_entries: usize, max_bytes: usize) {
+        let capacity = fetch_cache_capacity(max_entries);
+        self.max_bytes = max_bytes;
+        self.evict_to_capacity(capacity);
+        self.lru.resize(capacity);
+        self.evict_over_bytes();
+    }
+
+    fn get_fresh(&mut self, key: &FetchCacheKey, ttl_ms: u64) -> Option<CachedFetchResult> {
+        let result = self.lru.get(key).and_then(|cached| {
+            (cached.cached_at.elapsed().as_millis() < u128::from(ttl_ms)).then(|| cached.clone())
+        });
+        if result.is_none() {
+            self.remove(key);
+        }
+        result
+    }
+
+    fn refresh(&mut self, key: &FetchCacheKey, result: CachedFetchResult) {
+        self.insert(key.clone(), result);
+    }
+
+    fn insert(&mut self, key: FetchCacheKey, result: CachedFetchResult) {
+        let new_len = result.body.len();
+        if self.max_bytes > 0 && new_len > self.max_bytes {
+            return;
+        }
+
+        if let Some((_, evicted)) = self.lru.push(key, result) {
+            self.bytes = self.bytes.saturating_sub(evicted.body.len());
+        }
+        self.bytes = self.bytes.saturating_add(new_len);
+        self.evict_over_bytes();
+    }
+
+    fn remove(&mut self, key: &FetchCacheKey) {
+        if let Some(evicted) = self.lru.pop(key) {
+            self.bytes = self.bytes.saturating_sub(evicted.body.len());
+        }
+    }
+}
+
+/// Apply the process-wide fetch LRU limits from `cache.layers.fetch`.
+/// Existing request contexts share this cache, so applying the limits also
+/// resizes a cache that was initialized lazily before server startup.
+pub fn init_global_fetch_cache(max_entries: usize, max_bytes: usize) {
+    let cache = global_fetch_cache();
+    cache.state.lock().set_limits(max_entries, max_bytes);
+}
+
+pub(crate) fn init_global_fetch_cache_from_config(config: &Config) {
+    let fetch_layer = config.cache.layer(CACHE_LAYER_FETCH);
+    init_global_fetch_cache(fetch_layer.max_entries, fetch_layer.max_bytes);
 }
 
 fn global_fetch_cache() -> Arc<GlobalFetchCache> {
     Arc::clone(GLOBAL_FETCH_CACHE.get_or_init(|| {
         Arc::new(GlobalFetchCache {
-            state: Mutex::new(FetchLruState {
-                lru: LruCache::new(fetch_cache_capacity(DEFAULT_FETCH_CACHE_ENTRIES)),
-                bytes: 0,
-            }),
-            max_bytes: 0,
+            state: Mutex::new(FetchLruState::new(DEFAULT_FETCH_CACHE_ENTRIES, 0)),
         })
     }))
 }
@@ -160,28 +220,7 @@ fn global_in_flight_fetches() -> InFlightFetches {
 }
 
 fn put_fetch_cache_entry(cache: &GlobalFetchCache, key: FetchCacheKey, result: CachedFetchResult) {
-    let max_bytes = cache.max_bytes;
-    let new_len = result.body.len();
-    if max_bytes > 0 && new_len > max_bytes {
-        return;
-    }
-
-    let mut state = cache.state.lock();
-    if let Some((_, evicted)) = state.lru.push(key, result) {
-        state.bytes = state.bytes.saturating_sub(evicted.body.len());
-    }
-    state.bytes = state.bytes.saturating_add(new_len);
-
-    if max_bytes == 0 {
-        return;
-    }
-
-    while state.bytes > max_bytes {
-        let Some((_, evicted)) = state.lru.pop_lru() else {
-            break;
-        };
-        state.bytes = state.bytes.saturating_sub(evicted.body.len());
-    }
+    cache.state.lock().insert(key, result);
 }
 
 struct FetchCleanupGuard {
@@ -544,24 +583,15 @@ impl RequestContext {
 
         {
             let mut state = self.fetch_cache.state.lock();
-            if let Some(cached) = state.lru.get(&cache_key) {
-                let ttl_ms =
-                    options.get("cacheTTLMs").and_then(|t| t.parse::<u64>().ok()).unwrap_or(60_000);
+            let ttl_ms =
+                options.get("cacheTTLMs").and_then(|t| t.parse::<u64>().ok()).unwrap_or(60_000);
 
-                let elapsed_ms = cached.cached_at.elapsed().as_millis();
+            if let Some(mut result) = state.get_fresh(&cache_key, ttl_ms) {
+                result.was_cached = true;
+                result.tags = Self::merge_and_sort_tags(result.tags, tags);
 
-                if elapsed_ms < u128::from(ttl_ms) {
-                    let mut result = cached.clone();
-                    result.was_cached = true;
-                    result.tags = Self::merge_and_sort_tags(result.tags, tags);
-
-                    state.lru.put(cache_key.clone(), result.clone());
-
-                    return Ok(result);
-                }
-                if let Some(evicted) = state.lru.pop(&cache_key) {
-                    state.bytes = state.bytes.saturating_sub(evicted.body.len());
-                }
+                state.refresh(&cache_key, result.clone());
+                return Ok(result);
             }
         }
 
@@ -658,13 +688,20 @@ impl RequestContext {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, error::Error, io, process::Command};
+    use std::{
+        env,
+        error::Error,
+        fs, io,
+        process::{self, Command},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use axum::{Router, http::StatusCode, routing::get};
     use tokio::net::TcpListener;
     use tracing::subscriber;
 
     use super::*;
+    use crate::server::config::{Config, Mode};
 
     #[derive(Clone)]
     struct SharedLogWriter(Arc<Mutex<Vec<u8>>>);
@@ -812,6 +849,126 @@ mod tests {
         assert!(log.contains("route=/maintenance"));
         assert!(log.contains("retry_after_seconds=60"));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn configured_fetch_cache_limit_evicts_entries_for_upstream_fetches()
+    -> Result<(), Box<dyn Error + Send + Sync>> {
+        const ISOLATED_TEST: &str = "RARI_FETCH_CACHE_LIMIT_TEST";
+
+        if env::var_os(ISOLATED_TEST).is_none() {
+            let output = Command::new(env::current_exe()?)
+                .arg("--exact")
+                .arg("server::middleware::request_context::tests::configured_fetch_cache_limit_evicts_entries_for_upstream_fetches")
+                .arg("--nocapture")
+                .env(ISOLATED_TEST, "1")
+                .output()?;
+
+            assert!(
+                output.status.success(),
+                "isolated fetch cache limit test failed:\n{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "isolated fetch cache limit test did not run:\n{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return Ok(());
+        }
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let requests_for_handler = Arc::clone(&requests);
+        let app = Router::new().route(
+            "/{key}",
+            get(move || {
+                let requests = Arc::clone(&requests_for_handler);
+                async move {
+                    requests.fetch_add(1, Ordering::Relaxed);
+                    "upstream"
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let temp_dir =
+            env::temp_dir().join(format!("rari_test_fetch_cache_startup_{}", process::id()));
+        let dist_server_dir = temp_dir.join("dist").join("server");
+        fs::create_dir_all(&dist_server_dir)?;
+        let config_path = dist_server_dir.join("config.json");
+
+        // Model a RequestContext created before server boot installs its limits.
+        let context = RequestContext::new("/test".to_string());
+        unsafe { env::remove_var("RARI_CACHE_MAX_ENTRIES") };
+        fs::write(&config_path, r#"{"cache":{"layers":{"fetch":{"maxEntries":1}}}}"#)?;
+        let json_config =
+            Config::load_from_env_with_base_for_mode(Mode::Development, Some(&temp_dir))?;
+        assert_eq!(json_config.cache.layer(CACHE_LAYER_FETCH).max_entries, 1);
+        init_global_fetch_cache_from_config(&json_config);
+
+        let url_a = format!("http://{address}/json-a");
+        let url_b = format!("http://{address}/json-b");
+        context.fetch_with_cache(&url_a, FxHashMap::default()).await?;
+        context.fetch_with_cache(&url_b, FxHashMap::default()).await?;
+        let mut first_tag_options = FxHashMap::default();
+        first_tag_options.insert("tags".to_string(), r#"["first"]"#.to_string());
+        let third_fetch = context.fetch_with_cache(&url_a, first_tag_options).await?;
+
+        assert!(!third_fetch.was_cached);
+        assert_eq!(requests.load(Ordering::Relaxed), 3);
+
+        let mut second_tag_options = FxHashMap::default();
+        second_tag_options.insert("tags".to_string(), r#"["second"]"#.to_string());
+        let tagged_hit = context.fetch_with_cache(&url_a, second_tag_options).await?;
+        assert!(tagged_hit.was_cached);
+        assert_eq!(tagged_hit.tags, vec!["first", "second"]);
+        let persisted_tag_hit = context.fetch_with_cache(&url_a, FxHashMap::default()).await?;
+        assert!(persisted_tag_hit.was_cached);
+        assert_eq!(persisted_tag_hit.tags, vec!["first", "second"]);
+
+        assert_eq!(requests.load(Ordering::Relaxed), 3);
+
+        fs::write(&config_path, r#"{"cache":{"layers":{"fetch":{"maxBytes":0}}}}"#)?;
+        unsafe { env::set_var("RARI_CACHE_MAX_ENTRIES", "1") };
+        let environment_config =
+            Config::load_from_env_with_base_for_mode(Mode::Development, Some(&temp_dir))?;
+        assert_eq!(environment_config.cache.layer(CACHE_LAYER_FETCH).max_entries, 1);
+        init_global_fetch_cache_from_config(&environment_config);
+
+        let env_url_a = format!("http://{address}/env-a");
+        let env_url_b = format!("http://{address}/env-b");
+        context.fetch_with_cache(&env_url_a, FxHashMap::default()).await?;
+        context.fetch_with_cache(&env_url_b, FxHashMap::default()).await?;
+        let env_third_fetch = context.fetch_with_cache(&env_url_a, FxHashMap::default()).await?;
+        assert!(!env_third_fetch.was_cached);
+        assert_eq!(requests.load(Ordering::Relaxed), 6);
+
+        let url_c = format!("http://{address}/c");
+        init_global_fetch_cache(3, 0);
+        context.fetch_with_cache(&url_b, FxHashMap::default()).await?;
+        context.fetch_with_cache(&url_c, FxHashMap::default()).await?;
+        assert_eq!(requests.load(Ordering::Relaxed), 8);
+
+        init_global_fetch_cache(1, 0);
+        init_global_fetch_cache(3, "upstream".len());
+        let survivor_fetch = context.fetch_with_cache(&url_c, FxHashMap::default()).await?;
+        assert!(survivor_fetch.was_cached);
+        assert_eq!(requests.load(Ordering::Relaxed), 8);
+
+        init_global_fetch_cache(1, 4);
+        context.fetch_with_cache(&url_c, FxHashMap::default()).await?;
+        let oversized_fetch = context.fetch_with_cache(&url_c, FxHashMap::default()).await?;
+        assert!(!oversized_fetch.was_cached);
+
+        server.abort();
+
+        assert_eq!(requests.load(Ordering::Relaxed), 10);
+        let _ = fs::remove_dir_all(&temp_dir);
+        unsafe { env::remove_var("RARI_CACHE_MAX_ENTRIES") };
         Ok(())
     }
 
@@ -1248,13 +1405,7 @@ mod tests {
 
     #[test]
     fn test_fetch_cache_respects_max_bytes() {
-        let cache = GlobalFetchCache {
-            state: Mutex::new(FetchLruState {
-                lru: LruCache::new(fetch_cache_capacity(10)),
-                bytes: 0,
-            }),
-            max_bytes: 8,
-        };
+        let cache = GlobalFetchCache { state: Mutex::new(FetchLruState::new(10, 8)) };
 
         put_fetch_cache_entry(
             &cache,
@@ -1290,13 +1441,7 @@ mod tests {
 
     #[test]
     fn test_fetch_cache_rejects_oversized_entry() {
-        let cache = GlobalFetchCache {
-            state: Mutex::new(FetchLruState {
-                lru: LruCache::new(fetch_cache_capacity(10)),
-                bytes: 0,
-            }),
-            max_bytes: 4,
-        };
+        let cache = GlobalFetchCache { state: Mutex::new(FetchLruState::new(10, 4)) };
 
         put_fetch_cache_entry(
             &cache,
@@ -1317,13 +1462,7 @@ mod tests {
 
     #[test]
     fn test_fetch_cache_byte_accounting_on_capacity_eviction() {
-        let cache = GlobalFetchCache {
-            state: Mutex::new(FetchLruState {
-                lru: LruCache::new(fetch_cache_capacity(2)),
-                bytes: 0,
-            }),
-            max_bytes: 10,
-        };
+        let cache = GlobalFetchCache { state: Mutex::new(FetchLruState::new(2, 10)) };
 
         let entry = |body: &'static str| CachedFetchResult {
             body: Bytes::from(body),

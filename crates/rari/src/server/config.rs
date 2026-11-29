@@ -528,7 +528,13 @@ impl Config {
     ) -> Result<Self, ConfigError> {
         let mut config = match Self::from_env_with_base(base) {
             Ok(config) => config,
-            Err(_) => Self::new(mode),
+            Err(error) => {
+                tracing::error!(
+                    error = %error,
+                    "invalid environment configuration, booting with defaults"
+                );
+                Self::new(mode)
+            }
         };
         config.mode = mode;
         config.apply_mode_cache_control();
@@ -578,6 +584,7 @@ impl Config {
 
     pub fn from_env_with_base(base: Option<&Path>) -> Result<Self, ConfigError> {
         let mut config = Self::default();
+        let mut fetch_max_entries_explicit = false;
 
         if let Ok(mode_str) = env::var("RARI_MODE") {
             config.mode = match mode_str.cow_to_lowercase().as_ref() {
@@ -829,6 +836,11 @@ impl Config {
                             }
                             match serde_json::from_value::<CacheLayerConfig>(layer_value.clone()) {
                                 Ok(layer) => {
+                                    if layer_name == CACHE_LAYER_FETCH
+                                        && layer_value.get("maxEntries").is_some()
+                                    {
+                                        fetch_max_entries_explicit = true;
+                                    }
                                     config.cache.layers.insert(layer_name.clone(), layer);
                                 }
                                 Err(e) => {
@@ -896,7 +908,25 @@ impl Config {
             tracing::debug!("No dist/server/config.json found, using defaults");
         }
 
-        // Env wins over config.json for deploy-time overrides.
+        // Explicit fetch maxEntries in config.json takes precedence over the environment fallback.
+        if !fetch_max_entries_explicit {
+            if let Ok(raw_max_entries) = env::var("RARI_CACHE_MAX_ENTRIES") {
+                match raw_max_entries.parse::<usize>() {
+                    Ok(max_entries) => {
+                        if let Some(fetch_layer) = config.cache.layers.get_mut(CACHE_LAYER_FETCH) {
+                            fetch_layer.max_entries = max_entries;
+                        }
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            value = %raw_max_entries,
+                            "Invalid RARI_CACHE_MAX_ENTRIES value; ignoring fetch cache override"
+                        );
+                    }
+                }
+            }
+        }
+
         if let Ok(pool_size_str) = env::var("RARI_JS_POOL_SIZE") {
             let pool_size: usize = pool_size_str
                 .parse()
@@ -1146,7 +1176,7 @@ pub enum ConfigError {
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
-    use std::{fs::File, io::Write, process};
+    use std::{fs::File, io::Write, process, process::Command};
 
     use super::*;
 
@@ -1537,6 +1567,79 @@ mod tests {
         assert_eq!(module.default_ttl_secs, 3600);
         let fetch = cache.layer(CACHE_LAYER_FETCH);
         assert_eq!(fetch.max_entries, 1000);
+    }
+
+    #[test]
+    fn fetch_cache_entry_limit_uses_env_as_a_fallback_to_explicit_config() {
+        const ISOLATED_TEST: &str = "RARI_FETCH_CACHE_CONFIG_LIMIT_TEST";
+
+        if env::var_os(ISOLATED_TEST).is_none() {
+            let output = Command::new(env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("server::config::tests::fetch_cache_entry_limit_uses_env_as_a_fallback_to_explicit_config")
+                .arg("--nocapture")
+                .env(ISOLATED_TEST, "1")
+                .output()
+                .unwrap();
+
+            assert!(
+                output.status.success(),
+                "isolated fetch cache config test failed:\n{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "isolated fetch cache config test did not run:\n{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+
+        let temp_dir =
+            env::temp_dir().join(format!("rari_test_fetch_cache_config_{}", process::id()));
+        let dist_server_dir = temp_dir.join("dist").join("server");
+        fs::create_dir_all(&dist_server_dir).unwrap();
+        let config_path = dist_server_dir.join("config.json");
+
+        // The test is isolated in a subprocess, so these environment changes cannot race.
+        unsafe { env::remove_var("RARI_CACHE_MAX_ENTRIES") };
+        fs::write(&config_path, "{}").unwrap();
+        let defaults = Config::from_env_with_base(Some(&temp_dir)).unwrap();
+        assert_eq!(defaults.cache.layer(CACHE_LAYER_FETCH).max_entries, 1000);
+
+        fs::write(
+            &config_path,
+            r#"{"cache":{"layers":{"fetch":{"maxBytes":128},"response":{"maxEntries":17},"layout":{"maxEntries":23}}}}"#,
+        )
+        .unwrap();
+
+        unsafe { env::set_var("RARI_CACHE_MAX_ENTRIES", "500 ") };
+        let invalid_override =
+            Config::load_from_env_with_base_for_mode(Mode::Production, Some(&temp_dir)).unwrap();
+        let fetch = invalid_override.cache.layer(CACHE_LAYER_FETCH);
+        assert_eq!(fetch.max_entries, 1000);
+        assert_eq!(fetch.max_bytes, 128);
+        assert_eq!(invalid_override.cache.layer(CACHE_LAYER_RESPONSE).max_entries, 17);
+        assert_eq!(invalid_override.cache.layer(CACHE_LAYER_LAYOUT).max_entries, 23);
+
+        unsafe { env::set_var("RARI_CACHE_MAX_ENTRIES", "1") };
+        let environment_limit = Config::from_env_with_base(Some(&temp_dir)).unwrap();
+        assert_eq!(environment_limit.cache.layer(CACHE_LAYER_FETCH).max_entries, 1);
+        assert_eq!(environment_limit.cache.layer(CACHE_LAYER_FETCH).max_bytes, 128);
+        assert_eq!(environment_limit.cache.layer(CACHE_LAYER_RESPONSE).max_entries, 17);
+        assert_eq!(environment_limit.cache.layer(CACHE_LAYER_LAYOUT).max_entries, 23);
+
+        fs::write(
+            &config_path,
+            r#"{"cache":{"layers":{"fetch":{"maxEntries":3,"maxBytes":128}}}}"#,
+        )
+        .unwrap();
+        let explicit_limit = Config::from_env_with_base(Some(&temp_dir)).unwrap();
+        assert_eq!(explicit_limit.cache.layer(CACHE_LAYER_FETCH).max_entries, 3);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+        unsafe { env::remove_var("RARI_CACHE_MAX_ENTRIES") };
     }
 
     #[test]

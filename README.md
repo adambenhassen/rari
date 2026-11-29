@@ -54,6 +54,17 @@ Visit [rari.build/docs](https://rari.build/docs) for complete documentation, gui
 - Streaming SSR and Suspense
 - Deployment and production optimization
 
+## Cache configuration
+
+The process-wide fetch cache uses `cache.layers.fetch.maxEntries` from
+`dist/server/config.json` when that setting is present. Otherwise,
+`RARI_CACHE_MAX_ENTRIES` sets its entry limit. With neither configured, the
+fetch cache keeps the default limit of 1,000 entries. The fetch layer's
+`cache.layers.fetch.maxBytes` setting controls its payload byte limit; `0`
+means unlimited. This precedence is specific to the fetch cache. The response
+cache retains its existing handling of `RARI_CACHE_MAX_ENTRIES`, while layout
+limits remain independent.
+
 ## Performance
 
 rari delivers exceptional performance that significantly outperforms traditional React frameworks:
