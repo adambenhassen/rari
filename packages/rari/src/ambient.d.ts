@@ -97,6 +97,7 @@ declare global {
 
   interface RequestInit {
     rari?: {
+      cacheKeyIgnoreHeaders?: string[]
       revalidate?: number | false
       tags?: string[]
       timeout?: number

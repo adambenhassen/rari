@@ -34,6 +34,8 @@ function ensureFetchModule(): DenoFetchWasmModule {
 
 const requestDedupeMap = new Map<string, Promise<Response>>()
 const FILE_EXTENSION_REGEX = /\.([^./]+)$/
+// Credential headers scope private responses and stay in the in-flight key.
+const fetchCacheIdentityHeaders = new Set(['authorization', 'cookie', 'proxy-authorization'])
 
 interface RequestMeta {
   readonly url: string
@@ -44,6 +46,7 @@ interface RequestMeta {
 
 type CachedFetchInit = RequestInit & {
   rari?: {
+    cacheKeyIgnoreHeaders?: string[]
     revalidate?: number | false
     timeout?: number
     tags?: unknown
@@ -96,22 +99,45 @@ function extractValidTags(init: CachedFetchInit): string[] {
   return []
 }
 
+function extractCacheKeyIgnoreHeaders(init: CachedFetchInit): string[] {
+  const headers = init.rari?.cacheKeyIgnoreHeaders
+  if (!Array.isArray(headers)) return []
+
+  const ignoredHeaders = (headers as unknown[])
+    .filter((name): name is string => typeof name === 'string' && name.trim().length > 0)
+    .map(name => name.trim().toLowerCase())
+    .filter(name => !fetchCacheIdentityHeaders.has(name))
+
+  return Array.from(new Set(ignoredHeaders)).sort((a, b) => a.localeCompare(b))
+}
+
 function generateCacheKey(input: RequestInfo | URL, init: CachedFetchInit): string {
   const { url, method, headers } = resolveRequestMeta(input, init)
-  const headersStr = serializeCacheHeaders(headers != null ? new Headers(headers) : undefined)
+  const ignoredHeaders = new Set(extractCacheKeyIgnoreHeaders(init))
+  const headersStr = serializeCacheHeaders(
+    headers != null ? new Headers(headers) : undefined,
+    ignoredHeaders,
+  )
   const bodyStr = serializeCacheBody(init.body)
   const tagsStr = serializeCacheTags(init)
+  const ignorePolicyStr =
+    ignoredHeaders.size > 0
+      ? `:cacheKeyIgnoreHeaders:${JSON.stringify(Array.from(ignoredHeaders))}`
+      : ''
   const timeout = init.rari?.timeout ?? 5000
   const revalidate = init.rari?.revalidate ?? init.next?.revalidate
   const optionsStr = `:timeout:${timeout}:revalidate:${revalidate}`
-  return `${method}:${url}:${headersStr}:${bodyStr}${tagsStr}${optionsStr}`
+  return `${method}:${url}:${headersStr}:${bodyStr}${tagsStr}${optionsStr}${ignorePolicyStr}`
 }
 
-function serializeCacheHeaders(headers: Headers | undefined): string {
+function serializeCacheHeaders(
+  headers: Headers | undefined,
+  ignoredHeaders: ReadonlySet<string>,
+): string {
   if (headers == null) return '{}'
   const headerEntries: Array<[string, string]> = []
   for (const [name, value] of headers.entries()) {
-    headerEntries.push([name.toLowerCase(), value])
+    if (!ignoredHeaders.has(name.toLowerCase())) headerEntries.push([name.toLowerCase(), value])
   }
   headerEntries.sort((a, b) => a[0].localeCompare(b[0]))
   return JSON.stringify(headerEntries)
@@ -222,6 +248,11 @@ function buildRustFetchOptions(
 
   const validTags = extractValidTags(init)
   if (validTags.length > 0) options.tags = JSON.stringify(validTags)
+
+  const cacheKeyIgnoreHeaders = extractCacheKeyIgnoreHeaders(init)
+  if (cacheKeyIgnoreHeaders.length > 0) {
+    options.cacheKeyIgnoreHeaders = JSON.stringify(cacheKeyIgnoreHeaders)
+  }
 
   const rawTimeout = init.rari?.timeout ?? init.fetchOptions?.timeout
   const timeoutMs = rawTimeout ?? 5000

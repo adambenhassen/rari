@@ -123,6 +123,33 @@ await fetch('https://api.example.com/posts', {
 })
 ```
 
+### rari.cacheKeyIgnoreHeaders
+
+- **Type:** `string[]`
+- **Default:** `[]`
+
+List request headers that do not identify the resource and should not partition the fetch cache. Header names match case-insensitively. The headers are still sent to the upstream request with their values unchanged.
+
+```tsx
+await fetch('https://api.example.com/market/indices', {
+  headers: {
+    'X-Timestamp': timestamp,
+    'X-Signature': signature,
+    Authorization: `Bearer ${token}`,
+  },
+  rari: {
+    revalidate: 60,
+    cacheKeyIgnoreHeaders: ['X-Timestamp', 'X-Signature'],
+  },
+})
+```
+
+### Security considerations
+
+The fetch cache is shared across requests in a process. Omitting a credential or tenant header from its key could reuse a private response across callers. `Authorization`, `Proxy-Authorization`, and `Cookie` always stay in both the fetch cache key and the in-flight deduplication key, even if listed here.
+
+Every other header stays keyed by default. Treat application-specific identity headers, such as a tenant ID, as identity-bearing and do not list them. Use this option only for headers that cannot change the response representation, such as per-request signatures or timestamps.
+
 ## Request Deduplication
 
 Identical requests made during the same render pass are automatically deduplicated. If multiple components request the same URL with the same options, only one network request is made.

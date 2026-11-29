@@ -8,6 +8,10 @@ function env(name: string): string | undefined {
 }
 
 const port = env('PORT') ?? '3000'
+const echoPort = env('FETCH_CACHE_ECHO_PORT') ?? String(Number(port) + 1)
+if (Number(echoPort) === Number(port)) {
+  throw new Error('FETCH_CACHE_ECHO_PORT must differ from PORT')
+}
 const baseURL = env('BASE_URL') ?? `http://localhost:${port}`
 const isCI = env('CI') != null
 
@@ -29,21 +33,31 @@ export default defineConfig({
     video: 'retain-on-failure',
   },
 
-  webServer: {
-    command: `pnpm --filter rari build && pnpm --filter @test/app build && pnpm --filter @test/app start > "${getRariLogPath()}" 2>&1`,
-    url: `http://localhost:${port}`,
-    // Reusing a running server after `pnpm build` serves stale SSR HTML with outdated
-    // asset hashes (client JS 404s). Set E2E_REUSE_SERVER=1 to opt in locally.
-    reuseExistingServer: env('E2E_REUSE_SERVER') === '1',
-    timeout: 120000,
-    env: {
-      NODE_ENV: 'production',
-      RARI_ORIGIN: new URL(baseURL).origin,
-      RUST_LOG: 'debug',
-      MALLOC_CONF: 'prof:true,prof_active:true',
-      RARI_PROFILING_TOKEN: 'e2e-profiling-token',
+  webServer: [
+    {
+      command: 'node test/fixtures/fetch-cache-echo-server.mjs',
+      url: `http://localhost:${echoPort}/health`,
+      reuseExistingServer: env('E2E_REUSE_SERVER') === '1',
+      timeout: 120000,
+      env: { FETCH_CACHE_ECHO_PORT: echoPort },
     },
-  },
+    {
+      command: `pnpm --filter rari build && pnpm --filter @test/app build && pnpm --filter @test/app start > "${getRariLogPath()}" 2>&1`,
+      url: `http://localhost:${port}`,
+      // Reusing a running server after `pnpm build` serves stale SSR HTML with outdated
+      // asset hashes (client JS 404s). Set E2E_REUSE_SERVER=1 to opt in locally.
+      reuseExistingServer: env('E2E_REUSE_SERVER') === '1',
+      timeout: 120000,
+      env: {
+        NODE_ENV: 'production',
+        RARI_ORIGIN: new URL(baseURL).origin,
+        RUST_LOG: 'debug',
+        MALLOC_CONF: 'prof:true,prof_active:true',
+        RARI_PROFILING_TOKEN: 'e2e-profiling-token',
+        FETCH_CACHE_ECHO_PORT: echoPort,
+      },
+    },
+  ],
 
   projects: [
     {

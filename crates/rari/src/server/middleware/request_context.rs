@@ -70,17 +70,34 @@ pub struct CachedFetchResult {
 impl CachedFetchResult {
     /// 5xx responses are never cached: a transient backend error cached here
     /// is replayed to every render for the TTL (default 60s), turning a blip
-    /// into a minute of failures. 4xx stays cacheable, a missing article is
-    /// stable data worth deduplicating.
-    fn is_cacheable(&self) -> bool {
+    /// into a minute of failures. 401/403 and 429 responses for ignored-header
+    /// keys also stay uncached because signature failures and rate limits may
+    /// be short-lived. Other 4xx stays cacheable, a missing article is stable
+    /// data worth deduplicating.
+    fn is_cacheable(&self, cache_key: &FetchCacheKey) -> bool {
         self.status < 500
+            && !(matches!(cache_key, FetchCacheKey::IgnoredHeaders { .. })
+                && matches!(self.status, 401 | 403 | 429))
     }
 }
 
-type InFlightFetches =
-    Arc<DashMap<String, Arc<TokioMutex<Option<Result<CachedFetchResult, RariError>>>>>>;
-
 const DEFAULT_FETCH_CACHE_ENTRIES: usize = 1000;
+// Credential headers scope private responses and cannot be opted out of the key.
+const FETCH_CACHE_IDENTITY_HEADERS: [&str; 3] = ["authorization", "cookie", "proxy-authorization"];
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum FetchCacheKey {
+    Legacy(String),
+    IgnoredHeaders {
+        url: String,
+        ignored_headers: Vec<String>,
+        headers: Option<String>,
+        options: Vec<(String, String)>,
+    },
+}
+
+type InFlightFetches =
+    Arc<DashMap<FetchCacheKey, Arc<TokioMutex<Option<Result<CachedFetchResult, RariError>>>>>>;
 
 pub struct GlobalFetchCache {
     state: Mutex<FetchLruState>,
@@ -88,7 +105,7 @@ pub struct GlobalFetchCache {
 }
 
 struct FetchLruState {
-    lru: LruCache<String, CachedFetchResult>,
+    lru: LruCache<FetchCacheKey, CachedFetchResult>,
     bytes: usize,
 }
 
@@ -142,7 +159,7 @@ fn global_in_flight_fetches() -> InFlightFetches {
     Arc::clone(GLOBAL_IN_FLIGHT_FETCHES.get_or_init(|| Arc::new(DashMap::new())))
 }
 
-fn put_fetch_cache_entry(cache: &GlobalFetchCache, key: String, result: CachedFetchResult) {
+fn put_fetch_cache_entry(cache: &GlobalFetchCache, key: FetchCacheKey, result: CachedFetchResult) {
     let max_bytes = cache.max_bytes;
     let new_len = result.body.len();
     if max_bytes > 0 && new_len > max_bytes {
@@ -169,12 +186,12 @@ fn put_fetch_cache_entry(cache: &GlobalFetchCache, key: String, result: CachedFe
 
 struct FetchCleanupGuard {
     in_flight_fetches: InFlightFetches,
-    cache_key: String,
+    cache_key: FetchCacheKey,
     armed: bool,
 }
 
 impl FetchCleanupGuard {
-    fn new(in_flight_fetches: InFlightFetches, cache_key: String) -> Self {
+    fn new(in_flight_fetches: InFlightFetches, cache_key: FetchCacheKey) -> Self {
         Self { in_flight_fetches, cache_key, armed: true }
     }
 
@@ -405,12 +422,93 @@ impl RequestContext {
         merged
     }
 
-    fn generate_cache_key(url: &str, options: &FxHashMap<String, String>) -> String {
-        let cache_relevant_options: FxHashMap<_, _> = options
-            .iter()
-            .filter(|(k, _)| !matches!(k.as_str(), "cacheTTLMs" | "timeout" | "tags"))
+    fn generate_cache_key(url: &str, options: &FxHashMap<String, String>) -> FetchCacheKey {
+        let ignored_headers: FxHashSet<String> = options
+            .get("cacheKeyIgnoreHeaders")
+            .and_then(|headers| serde_json::from_str::<Vec<String>>(headers).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|name| name.to_ascii_lowercase())
+            .filter(|name| !FETCH_CACHE_IDENTITY_HEADERS.contains(&name.as_str()))
             .collect();
 
+        if ignored_headers.is_empty() {
+            let cache_relevant_options: FxHashMap<_, _> = options
+                .iter()
+                .filter(|(key, _)| {
+                    !matches!(
+                        key.as_str(),
+                        "cacheTTLMs" | "timeout" | "tags" | "cacheKeyIgnoreHeaders"
+                    )
+                })
+                .collect();
+            return FetchCacheKey::Legacy(Self::format_fetch_cache_key(
+                url,
+                &cache_relevant_options,
+            ));
+        }
+
+        let mut normalized_ignored_headers: Vec<_> = ignored_headers.iter().cloned().collect();
+        normalized_ignored_headers.sort_unstable();
+
+        let headers = options.get("headers").and_then(|headers_json| {
+            let Ok(headers) = serde_json::from_str::<Vec<(String, String)>>(headers_json) else {
+                return Some(Self::format_fetch_cache_header(headers_json));
+            };
+            let header_count = headers.len();
+            let filtered_headers: Vec<_> = headers
+                .into_iter()
+                .filter(|(name, _)| !ignored_headers.contains(&name.to_ascii_lowercase()))
+                .collect();
+
+            if filtered_headers.len() == header_count {
+                return Some(Self::format_fetch_cache_header(headers_json));
+            }
+            if filtered_headers.is_empty() {
+                return None;
+            }
+
+            let filtered_headers_json =
+                serde_json::to_string(&filtered_headers).unwrap_or_else(|_| headers_json.clone());
+            Some(Self::format_fetch_cache_header(&filtered_headers_json))
+        });
+
+        let mut cache_relevant_options: Vec<_> = options
+            .iter()
+            .filter(|(key, _)| {
+                !matches!(
+                    key.as_str(),
+                    "cacheTTLMs" | "timeout" | "tags" | "cacheKeyIgnoreHeaders" | "headers"
+                )
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        cache_relevant_options.sort_unstable();
+
+        FetchCacheKey::IgnoredHeaders {
+            url: url.to_string(),
+            ignored_headers: normalized_ignored_headers,
+            headers,
+            options: cache_relevant_options,
+        }
+    }
+
+    fn format_fetch_cache_header(headers: &str) -> String {
+        if headers.len() > 100 {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(headers.as_bytes());
+            let hash = hasher.finalize();
+            format!("h:{}", hex::encode(&hash[..8]))
+        } else {
+            headers.to_string()
+        }
+    }
+
+    fn format_fetch_cache_key(
+        url: &str,
+        cache_relevant_options: &FxHashMap<&String, &String>,
+    ) -> String {
         if cache_relevant_options.is_empty() {
             url.to_string()
         } else {
@@ -420,12 +518,8 @@ impl RequestContext {
             let opts_str = sorted_opts
                 .iter()
                 .map(|(k, v)| {
-                    if k.as_str() == "headers" && v.len() > 100 {
-                        use sha2::{Digest, Sha256};
-                        let mut hasher = Sha256::new();
-                        hasher.update(v.as_bytes());
-                        let hash = hasher.finalize();
-                        format!("{}=h:{}", k, hex::encode(&hash[..8]))
+                    if k.as_str() == "headers" {
+                        format!("{}={}", k, Self::format_fetch_cache_header(v))
                     } else {
                         format!("{k}={v}")
                     }
@@ -492,7 +586,7 @@ impl RequestContext {
                 if let Ok(ref mut cached) = result {
                     cached.tags = Self::merge_and_sort_tags(mem::take(&mut cached.tags), tags);
                     *guard = Some(Ok(cached.clone()));
-                    if cached.is_cacheable() {
+                    if cached.is_cacheable(&cache_key_for_task) {
                         put_fetch_cache_entry(&fetch_cache, cache_key_for_task, cached.clone());
                     }
                 }
@@ -508,7 +602,7 @@ impl RequestContext {
             *guard = Some(fetch_result.clone());
 
             if let Ok(ref cached_result) = fetch_result
-                && cached_result.is_cacheable()
+                && cached_result.is_cacheable(&cache_key_for_task)
             {
                 put_fetch_cache_entry(&fetch_cache, cache_key_for_task, cached_result.clone());
             }
@@ -564,8 +658,10 @@ impl RequestContext {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, io, process::Command};
+    use std::{env, error::Error, io, process::Command};
 
+    use axum::{Router, http::StatusCode, routing::get};
+    use tokio::net::TcpListener;
     use tracing::subscriber;
 
     use super::*;
@@ -735,7 +831,8 @@ mod tests {
             tags: Vec::new(),
         };
 
-        let test_key = format!("https://test-{}.example.com", uuid::Uuid::new_v4());
+        let test_key =
+            FetchCacheKey::Legacy(format!("https://test-{}.example.com", uuid::Uuid::new_v4()));
         put_fetch_cache_entry(cache, test_key.clone(), result);
 
         let new_len = cache.state.lock().lru.len();
@@ -745,6 +842,408 @@ mod tests {
         );
 
         assert!(cache.state.lock().lru.contains(&test_key));
+    }
+
+    #[test]
+    fn fetch_cache_key_without_named_headers_is_unchanged() {
+        let mut options = FxHashMap::default();
+        options.insert("headers".to_string(), r#"[["accept-language","en"]]"#.to_string());
+        options.insert("cacheTTLMs".to_string(), "60000".to_string());
+        options.insert("timeout".to_string(), "5000".to_string());
+        options.insert("tags".to_string(), "[]".to_string());
+
+        assert_eq!(
+            RequestContext::generate_cache_key("https://api.example.com/items", &options),
+            FetchCacheKey::Legacy(
+                r#"https://api.example.com/items?headers=[["accept-language","en"]]"#.to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn fetch_cache_identity_headers_remain_keyed_when_listed_to_ignore() {
+        for (name, first_value, second_value) in [
+            ("Authorization", "Bearer first", "Bearer second"),
+            ("Proxy-Authorization", "Basic first", "Basic second"),
+            ("Cookie", "session=first", "session=second"),
+        ] {
+            let cache_key = |value: &str| {
+                let mut options = FxHashMap::default();
+                options.insert(
+                    "headers".to_string(),
+                    serde_json::json!([[name, value], ["X-Timestamp", "1700000000"]]).to_string(),
+                );
+                options.insert(
+                    "cacheKeyIgnoreHeaders".to_string(),
+                    serde_json::json!([name, "X-Timestamp"]).to_string(),
+                );
+                RequestContext::generate_cache_key("https://api.example.com/private", &options)
+            };
+
+            assert_ne!(cache_key(first_value), cache_key(second_value), "{name} must remain keyed");
+        }
+    }
+
+    #[test]
+    fn fetch_cache_key_separates_and_normalizes_ignore_policies() {
+        let cache_key = |headers: Option<&str>, ignored_headers: Option<&str>| {
+            let mut options = FxHashMap::default();
+            if let Some(headers) = headers {
+                options.insert("headers".to_string(), headers.to_string());
+            }
+            if let Some(ignored_headers) = ignored_headers {
+                options.insert("cacheKeyIgnoreHeaders".to_string(), ignored_headers.to_string());
+            }
+            RequestContext::generate_cache_key("https://api.example.com/items", &options)
+        };
+
+        let opted_in = cache_key(Some(r#"[["X-Signature","sig"]]"#), Some(r#"["X-Signature"]"#));
+        let opted_in_normalized =
+            cache_key(Some(r#"[["X-Signature","sig"]]"#), Some(r#"["x-signature","X-SIGNATURE"]"#));
+        let opted_in_without_header = cache_key(None, Some(r#"["x-signature"]"#));
+        let unopted = cache_key(None, None);
+
+        assert_eq!(opted_in, opted_in_normalized);
+        assert_eq!(opted_in, opted_in_without_header);
+        assert_ne!(opted_in_without_header, unopted);
+    }
+
+    #[test]
+    fn fetch_cache_key_separates_ignore_policy_from_url_query() {
+        let base_url = "https://api.example.com/items";
+        let mut opted_in_options = FxHashMap::default();
+        opted_in_options.insert(
+            "cacheKeyIgnoreHeaders".to_string(),
+            serde_json::json!(["X-Signature"]).to_string(),
+        );
+        let opted_in = RequestContext::generate_cache_key(base_url, &opted_in_options);
+
+        let policy_like_query =
+            r#"https://api.example.com/items?cacheKeyIgnoreHeaders=["x-signature"]"#;
+        let unopted = RequestContext::generate_cache_key(policy_like_query, &FxHashMap::default());
+
+        assert_ne!(opted_in, unopted);
+    }
+
+    fn named_fetch_cache_test_options(
+        timestamp: &str,
+        signature: &str,
+        authorization: &str,
+        ignored_headers: &[&str],
+    ) -> FxHashMap<String, String> {
+        let mut options = FxHashMap::default();
+        options.insert(
+            "headers".to_string(),
+            serde_json::json!([
+                ["X-Timestamp", timestamp],
+                ["X-Signature", signature],
+                ["Authorization", authorization]
+            ])
+            .to_string(),
+        );
+        options.insert("cacheTTLMs".to_string(), "60000".to_string());
+        options.insert(
+            "cacheKeyIgnoreHeaders".to_string(),
+            serde_json::json!(ignored_headers).to_string(),
+        );
+        options
+    }
+
+    async fn fetch_with_named_headers(
+        ctx: &RequestContext,
+        url: &str,
+        timestamp: &str,
+        signature: &str,
+        authorization: &str,
+        ignored_headers: &[&str],
+    ) -> Result<CachedFetchResult, RariError> {
+        ctx.fetch_with_cache(
+            url,
+            named_fetch_cache_test_options(timestamp, signature, authorization, ignored_headers),
+        )
+        .await
+    }
+
+    fn expire_cached_fetch(
+        ctx: &RequestContext,
+        cache_key: &FetchCacheKey,
+        cached_at: Instant,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut fetch_state = ctx.fetch_cache.state.lock();
+        let cached = fetch_state
+            .lru
+            .get_mut(cache_key)
+            .ok_or("the third response should be in the fetch cache")?;
+        cached.cached_at = cached_at;
+        Ok(())
+    }
+
+    fn assert_forwarded_named_fetch_headers(requests: &[HeaderMap]) {
+        assert_eq!(requests.len(), 4);
+        assert_eq!(
+            requests[0].get("x-timestamp").and_then(|v| v.to_str().ok()),
+            Some("1700000000")
+        );
+        assert_eq!(requests[0].get("x-signature").and_then(|v| v.to_str().ok()), Some("aaa"));
+        assert_eq!(
+            requests[0].get("authorization").and_then(|v| v.to_str().ok()),
+            Some("Bearer first")
+        );
+        assert_eq!(
+            requests[1].get("authorization").and_then(|v| v.to_str().ok()),
+            Some("Bearer second")
+        );
+        assert_eq!(
+            requests[2].get("authorization").and_then(|v| v.to_str().ok()),
+            Some("Bearer first")
+        );
+        assert_eq!(
+            requests[3].get("x-timestamp").and_then(|v| v.to_str().ok()),
+            Some("1700000003")
+        );
+        assert_eq!(requests[3].get("x-signature").and_then(|v| v.to_str().ok()), Some("ddd"));
+    }
+
+    #[tokio::test]
+    async fn named_fetch_cache_headers_are_forwarded_but_do_not_partition_entries()
+    -> Result<(), Box<dyn Error>> {
+        let received_requests = Arc::new(Mutex::new(Vec::<HeaderMap>::new()));
+        let received_requests_for_handler = Arc::clone(&received_requests);
+        let app = Router::new().route(
+            "/api/v1/market/indices",
+            get(move |headers: HeaderMap| {
+                let received_requests = Arc::clone(&received_requests_for_handler);
+                async move {
+                    received_requests.lock().push(headers);
+                    "upstream response"
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let url = format!("http://{address}/api/v1/market/indices?test={}", Uuid::new_v4());
+        let ctx = RequestContext::new("/test".to_string());
+
+        let first = fetch_with_named_headers(
+            &ctx,
+            &url,
+            "1700000000",
+            "aaa",
+            "Bearer first",
+            &["X-Timestamp", "X-Signature"],
+        )
+        .await?;
+        assert!(!first.was_cached);
+
+        let second = fetch_with_named_headers(
+            &ctx,
+            &url,
+            "1700000001",
+            "bbb",
+            "Bearer first",
+            &["x-timestamp", "x-signature"],
+        )
+        .await?;
+        assert!(
+            second.was_cached,
+            "fetches that differ only in named headers should share the cached response"
+        );
+
+        let third_options = named_fetch_cache_test_options(
+            "1700000002",
+            "ccc",
+            "Bearer second",
+            &["X-Timestamp", "X-Signature"],
+        );
+        let third = ctx.fetch_with_cache(&url, third_options.clone()).await?;
+        assert!(!third.was_cached, "an unnamed Authorization header must partition the cache");
+
+        let different_query = format!("{url}&different-query=yes");
+        let query_miss = fetch_with_named_headers(
+            &ctx,
+            &different_query,
+            "1700000000",
+            "aaa",
+            "Bearer first",
+            &["X-Timestamp", "X-Signature"],
+        )
+        .await?;
+        assert!(!query_miss.was_cached, "a different query string must partition the cache");
+
+        let cache_key = RequestContext::generate_cache_key(&url, &third_options);
+        let expired_at = Instant::now()
+            .checked_sub(Duration::from_secs(61))
+            .ok_or("monotonic clock is too young to simulate an expired entry")?;
+        expire_cached_fetch(&ctx, &cache_key, expired_at)?;
+        let expired = fetch_with_named_headers(
+            &ctx,
+            &url,
+            "1700000003",
+            "ddd",
+            "Bearer second",
+            &["x-timestamp", "x-signature"],
+        )
+        .await?;
+        assert!(!expired.was_cached, "an expired cache entry must fetch upstream again");
+
+        assert_forwarded_named_fetch_headers(&received_requests.lock());
+
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_cache_separates_opted_and_unopted_requests() -> Result<(), Box<dyn Error>> {
+        let received_requests = Arc::new(Mutex::new(Vec::<HeaderMap>::new()));
+        let received_requests_for_handler = Arc::clone(&received_requests);
+        let app = Router::new().route(
+            "/",
+            get(move |headers: HeaderMap| {
+                let received_requests = Arc::clone(&received_requests_for_handler);
+                async move {
+                    received_requests.lock().push(headers);
+                    "upstream response"
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let url = format!("http://{address}/?test={}", Uuid::new_v4());
+        let ctx = RequestContext::new("/test".to_string());
+
+        let mut opted_in_options = FxHashMap::default();
+        opted_in_options.insert(
+            "headers".to_string(),
+            serde_json::json!([["X-Signature", "signed"]]).to_string(),
+        );
+        opted_in_options.insert("cacheTTLMs".to_string(), "60000".to_string());
+        opted_in_options.insert(
+            "cacheKeyIgnoreHeaders".to_string(),
+            serde_json::json!(["X-Signature"]).to_string(),
+        );
+        let opted_in = ctx.fetch_with_cache(&url, opted_in_options).await?;
+        assert!(!opted_in.was_cached);
+
+        let mut unopted_options = FxHashMap::default();
+        unopted_options.insert("cacheTTLMs".to_string(), "60000".to_string());
+        let unopted = ctx.fetch_with_cache(&url, unopted_options).await?;
+        assert!(!unopted.was_cached);
+
+        let requests = received_requests.lock();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].get("x-signature").and_then(|value| value.to_str().ok()),
+            Some("signed")
+        );
+        assert!(requests[1].get("x-signature").is_none());
+
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_cache_does_not_replay_transient_errors_for_ignored_headers()
+    -> Result<(), Box<dyn Error>> {
+        let received_requests = Arc::new(Mutex::new(Vec::<HeaderMap>::new()));
+        let received_requests_for_handler = Arc::clone(&received_requests);
+        let app = Router::new().route(
+            "/",
+            get(move |headers: HeaderMap| {
+                let received_requests = Arc::clone(&received_requests_for_handler);
+                async move {
+                    let signature = headers
+                        .get("x-signature")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    received_requests.lock().push(headers);
+                    if signature == "expired" {
+                        (StatusCode::UNAUTHORIZED, "signature rejected")
+                    } else if signature == "limited" {
+                        (StatusCode::TOO_MANY_REQUESTS, "rate limited")
+                    } else {
+                        (StatusCode::OK, "upstream response")
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let url = format!("http://{address}/?test={}", Uuid::new_v4());
+        let ctx = RequestContext::new("/test".to_string());
+
+        let first = fetch_with_named_headers(
+            &ctx,
+            &url,
+            "1700000000",
+            "expired",
+            "Bearer same-client",
+            &["X-Timestamp", "X-Signature"],
+        )
+        .await?;
+        assert_eq!(first.status, 401);
+        assert!(!first.was_cached);
+
+        let next = fetch_with_named_headers(
+            &ctx,
+            &url,
+            "1700000001",
+            "rotated",
+            "Bearer same-client",
+            &["X-Timestamp", "X-Signature"],
+        )
+        .await?;
+        assert_eq!(next.status, 200);
+        assert!(!next.was_cached, "an auth failure must not poison the shared entry");
+
+        let limited_url = format!("http://{address}/?test={}", Uuid::new_v4());
+        let limited = fetch_with_named_headers(
+            &ctx,
+            &limited_url,
+            "1700000002",
+            "limited",
+            "Bearer same-client",
+            &["X-Timestamp", "X-Signature"],
+        )
+        .await?;
+        assert_eq!(limited.status, 429);
+
+        let recovered = fetch_with_named_headers(
+            &ctx,
+            &limited_url,
+            "1700000003",
+            "recovered",
+            "Bearer same-client",
+            &["X-Timestamp", "X-Signature"],
+        )
+        .await?;
+        assert_eq!(recovered.status, 200);
+        assert!(!recovered.was_cached, "a rate limit must not poison the shared entry");
+
+        let requests = received_requests.lock();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(
+            requests[0].get("x-signature").and_then(|value| value.to_str().ok()),
+            Some("expired")
+        );
+        assert_eq!(
+            requests[1].get("x-signature").and_then(|value| value.to_str().ok()),
+            Some("rotated")
+        );
+        assert_eq!(
+            requests[2].get("x-signature").and_then(|value| value.to_str().ok()),
+            Some("limited")
+        );
+        assert_eq!(
+            requests[3].get("x-signature").and_then(|value| value.to_str().ok()),
+            Some("recovered")
+        );
+
+        server.abort();
+        Ok(())
     }
 
     #[test]
@@ -759,7 +1258,7 @@ mod tests {
 
         put_fetch_cache_entry(
             &cache,
-            "a".into(),
+            FetchCacheKey::Legacy("a".into()),
             CachedFetchResult {
                 body: Bytes::from("12345"),
                 status: 200,
@@ -771,7 +1270,7 @@ mod tests {
         );
         put_fetch_cache_entry(
             &cache,
-            "b".into(),
+            FetchCacheKey::Legacy("b".into()),
             CachedFetchResult {
                 body: Bytes::from("12345"),
                 status: 200,
@@ -784,8 +1283,8 @@ mod tests {
 
         let guard = cache.state.lock();
         assert_eq!(guard.lru.len(), 1);
-        assert!(guard.lru.contains("b"));
-        assert!(!guard.lru.contains("a"));
+        assert!(guard.lru.contains(&FetchCacheKey::Legacy("b".into())));
+        assert!(!guard.lru.contains(&FetchCacheKey::Legacy("a".into())));
         assert_eq!(guard.bytes, 5);
     }
 
@@ -801,7 +1300,7 @@ mod tests {
 
         put_fetch_cache_entry(
             &cache,
-            "big".into(),
+            FetchCacheKey::Legacy("big".into()),
             CachedFetchResult {
                 body: Bytes::from("12345"),
                 status: 200,
@@ -835,15 +1334,15 @@ mod tests {
             tags: Vec::new(),
         };
 
-        put_fetch_cache_entry(&cache, "a".into(), entry("12345"));
-        put_fetch_cache_entry(&cache, "b".into(), entry("12345"));
-        put_fetch_cache_entry(&cache, "c".into(), entry("12345"));
+        put_fetch_cache_entry(&cache, FetchCacheKey::Legacy("a".into()), entry("12345"));
+        put_fetch_cache_entry(&cache, FetchCacheKey::Legacy("b".into()), entry("12345"));
+        put_fetch_cache_entry(&cache, FetchCacheKey::Legacy("c".into()), entry("12345"));
 
         let guard = cache.state.lock();
         assert_eq!(guard.lru.len(), 2);
-        assert!(!guard.lru.contains("a"));
-        assert!(guard.lru.contains("b"));
-        assert!(guard.lru.contains("c"));
+        assert!(!guard.lru.contains(&FetchCacheKey::Legacy("a".into())));
+        assert!(guard.lru.contains(&FetchCacheKey::Legacy("b".into())));
+        assert!(guard.lru.contains(&FetchCacheKey::Legacy("c".into())));
         assert_eq!(guard.bytes, 10);
     }
 }
