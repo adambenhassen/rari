@@ -1,6 +1,7 @@
 use std::{
     env,
-    future::Future,
+    future::{self, Future},
+    mem,
     pin::Pin,
     rc::Rc,
     sync::Arc,
@@ -11,6 +12,8 @@ use std::{
 
 use base64::engine::general_purpose::STANDARD;
 use deno_core::{ModuleSpecifier, v8};
+use deno_runtime::ops::worker_host::WorkersTable;
+use parking_lot::Mutex;
 use rari_error::RariError;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
@@ -22,6 +25,7 @@ use tokio::{
 
 use crate::{
     runtime::{
+        cpu_profiler,
         factory::{
             component_ops::pending_component_id,
             executor::{self, execute_script},
@@ -174,6 +178,206 @@ enum JsRequest {
 pub struct RariRuntime {
     request_sender: mpsc::Sender<JsRequest>,
     priority_sender: mpsc::Sender<JsRequest>,
+    _profiled_thread: Option<Arc<ProfiledRuntimeThread>>,
+}
+
+struct ProfiledRuntimeThread {
+    shutdown_sender: mpsc::UnboundedSender<RuntimeShutdownSignal>,
+}
+
+struct ProfiledRuntimeThreadJoin {
+    shutdown_sender: mpsc::UnboundedSender<RuntimeShutdownSignal>,
+    join_handle: thread::JoinHandle<()>,
+}
+
+#[derive(Clone, Copy)]
+enum RuntimeShutdownSignal {
+    RuntimeDropped,
+    ServerShutdown { deadline: Instant },
+}
+
+#[derive(Default)]
+struct ProfiledShutdownState {
+    server_shutdown_started: bool,
+    deadline: Option<Instant>,
+}
+
+const PROFILED_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+static PROFILED_SHUTDOWN_STATE: Mutex<ProfiledShutdownState> =
+    Mutex::new(ProfiledShutdownState { server_shutdown_started: false, deadline: None });
+
+/// Keep handles after runtime owners are dropped. Registration reaps completed
+/// threads; process shutdown waits on the remaining threads with a bound.
+static PROFILED_THREADS: Mutex<Vec<ProfiledRuntimeThreadJoin>> = Mutex::new(Vec::new());
+
+impl ProfiledRuntimeThread {
+    fn request_shutdown(&self) {
+        let mut state = PROFILED_SHUTDOWN_STATE.lock();
+        request_profiled_runtime_shutdown(
+            &self.shutdown_sender,
+            &mut state,
+            Instant::now(),
+            cpu_profiler::set_worker_profile_admission_deadline,
+        );
+    }
+}
+
+fn request_profiled_runtime_shutdown(
+    shutdown_sender: &mpsc::UnboundedSender<RuntimeShutdownSignal>,
+    state: &mut ProfiledShutdownState,
+    now: Instant,
+    set_worker_deadline: impl FnOnce(Instant),
+) {
+    let signal = owner_drop_shutdown_signal(state, now);
+    if let RuntimeShutdownSignal::ServerShutdown { deadline } = signal {
+        set_worker_deadline(deadline);
+    }
+    if shutdown_sender.send(signal).is_err() {
+        tracing::debug!("V8 CPU profile runtime thread already stopped");
+    }
+}
+
+fn owner_drop_shutdown_signal(
+    state: &mut ProfiledShutdownState,
+    now: Instant,
+) -> RuntimeShutdownSignal {
+    if !state.server_shutdown_started {
+        return RuntimeShutdownSignal::RuntimeDropped;
+    }
+    let deadline = *state.deadline.get_or_insert(now + PROFILED_RUNTIME_SHUTDOWN_TIMEOUT);
+    RuntimeShutdownSignal::ServerShutdown { deadline }
+}
+
+fn mark_server_shutdown_started(state: &mut ProfiledShutdownState) {
+    state.server_shutdown_started = true;
+}
+
+pub async fn mark_server_shutdown_after(shutdown: impl Future<Output = ()> + Send) {
+    shutdown.await;
+    mark_server_shutdown_started(&mut PROFILED_SHUTDOWN_STATE.lock());
+}
+
+fn server_shutdown_deadline() -> Instant {
+    let mut state = PROFILED_SHUTDOWN_STATE.lock();
+    start_profile_flush_budget(
+        &mut state,
+        Instant::now(),
+        cpu_profiler::set_worker_profile_admission_deadline,
+    )
+}
+
+fn start_profile_flush_budget(
+    state: &mut ProfiledShutdownState,
+    now: Instant,
+    set_worker_deadline: impl FnOnce(Instant),
+) -> Instant {
+    let deadline = now + PROFILED_RUNTIME_SHUTDOWN_TIMEOUT;
+    state.deadline = Some(deadline);
+    set_worker_deadline(deadline);
+    state.server_shutdown_started = true;
+    deadline
+}
+
+fn request_profiled_runtime_shutdown_until(
+    shutdown_sender: &mpsc::UnboundedSender<RuntimeShutdownSignal>,
+    deadline: Instant,
+) {
+    if shutdown_sender.send(RuntimeShutdownSignal::ServerShutdown { deadline }).is_err() {
+        tracing::debug!("V8 CPU profile runtime thread already stopped");
+    }
+}
+
+fn register_profiled_runtime_thread(
+    threads: &mut Vec<ProfiledRuntimeThreadJoin>,
+    shutdown_sender: mpsc::UnboundedSender<RuntimeShutdownSignal>,
+    join_handle: thread::JoinHandle<()>,
+) -> Arc<ProfiledRuntimeThread> {
+    reap_finished_profiled_threads(threads);
+    let profiled_thread =
+        Arc::new(ProfiledRuntimeThread { shutdown_sender: shutdown_sender.clone() });
+    threads.push(ProfiledRuntimeThreadJoin { shutdown_sender, join_handle });
+    profiled_thread
+}
+
+fn reap_finished_profiled_threads(threads: &mut Vec<ProfiledRuntimeThreadJoin>) {
+    let mut index = 0;
+    while index < threads.len() {
+        if threads[index].join_handle.is_finished() {
+            let profiled_thread = threads.swap_remove(index);
+            join_finished_profiled_thread(profiled_thread.join_handle);
+        } else {
+            index += 1;
+        }
+    }
+}
+
+fn join_finished_profiled_thread(join_handle: thread::JoinHandle<()>) {
+    if join_handle.join().is_err() {
+        tracing::error!("V8 CPU profile runtime thread panicked");
+    }
+}
+
+fn request_profiled_threads_shutdown_until(
+    threads: &[ProfiledRuntimeThreadJoin],
+    deadline: Instant,
+) {
+    for profiled_thread in threads {
+        request_profiled_runtime_shutdown_until(&profiled_thread.shutdown_sender, deadline);
+    }
+}
+
+fn wait_for_profiled_threads(threads: Vec<ProfiledRuntimeThreadJoin>, deadline: Instant) {
+    while threads.iter().any(|profiled_thread| !profiled_thread.join_handle.is_finished()) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+
+    for profiled_thread in threads {
+        if profiled_thread.join_handle.is_finished() {
+            join_finished_profiled_thread(profiled_thread.join_handle);
+        } else {
+            tracing::error!(
+                "Timed out waiting for V8 CPU profile runtime thread; profile was not flushed"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+fn shutdown_profiled_threads(threads: Vec<ProfiledRuntimeThreadJoin>, deadline: Instant) {
+    request_profiled_threads_shutdown_until(&threads, deadline);
+    wait_for_profiled_threads(threads, deadline);
+}
+
+impl Drop for ProfiledRuntimeThread {
+    fn drop(&mut self) {
+        self.request_shutdown();
+    }
+}
+
+/// Stops profiled runtime and worker threads, waiting up to five seconds for their
+/// profiles to be written. Does nothing when profiling is not enabled.
+pub fn shutdown_profiled_runtimes() {
+    let threads = mem::take(&mut *PROFILED_THREADS.lock());
+    let deadline = server_shutdown_deadline();
+    request_profiled_threads_shutdown_until(&threads, deadline);
+    cpu_profiler::terminate_worker_profiles(deadline);
+    wait_for_profiled_threads(threads, deadline);
+    cpu_profiler::terminate_worker_profiles(deadline);
+    if !cpu_profiler::wait_for_worker_profiles_until(deadline) {
+        tracing::error!(
+            "Timed out waiting for Deno worker CPU profiles; worker profiles may not have been flushed"
+        );
+    }
+    if !cpu_profiler::wait_for_profile_writes_until(deadline) {
+        tracing::error!(
+            "Timed out waiting for V8 CPU profile writes; profiles may not have been flushed"
+        );
+    }
+    *PROFILED_SHUTDOWN_STATE.lock() = ProfiledShutdownState::default();
 }
 
 fn is_priority_js_request(req: &JsRequest) -> bool {
@@ -217,6 +421,70 @@ async fn recv_js_request(
     }
 }
 
+async fn recv_js_request_or_shutdown(
+    priority_receiver: &mut mpsc::Receiver<JsRequest>,
+    request_receiver: &mut mpsc::Receiver<JsRequest>,
+    shutdown_receiver: &mut Option<mpsc::UnboundedReceiver<RuntimeShutdownSignal>>,
+    shutdown_deadline: &mut Option<Instant>,
+) -> Option<JsRequest> {
+    if let Some(shutdown_receiver) = shutdown_receiver.as_mut() {
+        tokio::select! {
+            biased;
+            shutdown = shutdown_receiver.recv() => {
+                if let Some(RuntimeShutdownSignal::ServerShutdown { deadline }) = shutdown {
+                    *shutdown_deadline = Some(deadline);
+                }
+                None
+            },
+            request = recv_js_request(priority_receiver, request_receiver) => request,
+        }
+    } else {
+        recv_js_request(priority_receiver, request_receiver).await
+    }
+}
+
+async fn wait_for_profile_rotation(deadline: Option<time::Instant>) {
+    if let Some(deadline) = deadline {
+        time::sleep_until(deadline).await;
+    } else {
+        future::pending::<()>().await;
+    }
+}
+
+fn profile_rotation_deadline(interval: Duration) -> Option<time::Instant> {
+    let deadline = time::Instant::now().checked_add(interval);
+    if deadline.is_none() {
+        tracing::error!(
+            interval_secs = interval.as_secs(),
+            "V8 CPU profile rotation disabled: interval exceeds the system clock range"
+        );
+    }
+    deadline
+}
+
+fn rotate_cpu_profile_if_due(
+    js_runtime: &mut deno_core::JsRuntime,
+    maybe_cpu_profiler: &mut Option<cpu_profiler::CpuProfile>,
+    profile_config: Option<&cpu_profiler::CpuProfileConfig>,
+    profile_group_id: usize,
+    rotation_interval: Option<Duration>,
+    next_rotation: &mut Option<time::Instant>,
+) {
+    let Some(deadline) = *next_rotation else {
+        return;
+    };
+    if time::Instant::now() < deadline {
+        return;
+    }
+
+    if let Some(profiler) = maybe_cpu_profiler.as_mut() {
+        cpu_profiler::stop(profiler);
+    }
+    *maybe_cpu_profiler = profile_config
+        .map(|config| cpu_profiler::start_for_runtime(js_runtime, config, profile_group_id));
+    *next_rotation = rotation_interval.and_then(profile_rotation_deadline);
+}
+
 impl RariRuntime {
     async fn send_js_request(&self, req: JsRequest) -> Result<(), RariError> {
         let sender =
@@ -228,12 +496,32 @@ impl RariRuntime {
             .map_err(|_| RariError::js_runtime(JS_EXECUTOR_CHANNEL_CLOSED_ERROR.to_string()))
     }
 
-    #[expect(clippy::too_many_lines)]
     pub fn new(env_vars: Option<FxHashMap<String, String>>) -> Self {
+        Self::new_with_profile_config(
+            env_vars,
+            cpu_profiler::next_profile_group_id(),
+            cpu_profiler::config_from_env(),
+        )
+    }
+
+    #[expect(clippy::too_many_lines)]
+    pub(super) fn new_with_profile_config(
+        env_vars: Option<FxHashMap<String, String>>,
+        profile_group_id: usize,
+        profile_config: Option<cpu_profiler::CpuProfileConfig>,
+    ) -> Self {
         let (request_sender, mut request_receiver) = mpsc::channel(CHANNEL_CAPACITY);
         let (priority_sender, mut priority_receiver) = mpsc::channel(CHANNEL_CAPACITY);
+        let profile_rotation_interval =
+            profile_config.as_ref().and_then(cpu_profiler::CpuProfileConfig::rotation_interval);
+        let (shutdown_sender, mut shutdown_receiver) = if profile_config.is_some() {
+            let (sender, receiver) = mpsc::unbounded_channel();
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
 
-        thread::spawn(move || {
+        let join_handle = thread::spawn(move || {
             #[expect(clippy::expect_used, reason = "Infallible operation with valid inputs")]
             let runtime = Builder::new_current_thread()
                 .enable_all()
@@ -241,15 +529,31 @@ impl RariRuntime {
                 .expect("Failed to create Tokio runtime");
 
             runtime.block_on(async {
+                let mut profile_shutdown_deadline = None;
                 loop {
                     let Ok((mut js_runtime, module_loader)) = build_js_runtime(env_vars.clone())
                     else {
-                        time::sleep(Duration::from_millis(
-                            RUNTIME_RESTART_DELAY_MS,
-                        ))
-                        .await;
+                        let should_stop = if let Some(receiver) = shutdown_receiver.as_mut() {
+                            tokio::select! {
+                                _ = receiver.recv() => true,
+                                () = time::sleep(Duration::from_millis(RUNTIME_RESTART_DELAY_MS)) => false,
+                            }
+                        } else {
+                            time::sleep(Duration::from_millis(RUNTIME_RESTART_DELAY_MS)).await;
+                            false
+                        };
+                        if should_stop {
+                            break;
+                        }
                         continue;
                     };
+                    let mut maybe_cpu_profiler = profile_config
+                        .as_ref()
+                        .map(|config| {
+                            cpu_profiler::start_for_runtime(&mut js_runtime, config, profile_group_id)
+                        });
+                    let mut next_profile_rotation =
+                        profile_rotation_interval.and_then(profile_rotation_deadline);
 
                     let mut continue_processing = true;
                     let mut pending_batches: Vec<PendingBatch> = Vec::new();
@@ -262,6 +566,16 @@ impl RariRuntime {
                     let mut event_loop_busy = false;
 
                     while continue_processing {
+                        if next_profile_rotation.is_some() {
+                            rotate_cpu_profile_if_due(
+                                &mut js_runtime,
+                                &mut maybe_cpu_profiler,
+                                profile_config.as_ref(),
+                                profile_group_id,
+                                profile_rotation_interval,
+                                &mut next_profile_rotation,
+                            );
+                        }
                         let has_pending =
                             !pending_batches.is_empty() || !pending_streams.is_empty();
                         if has_pending {
@@ -288,7 +602,12 @@ impl RariRuntime {
                             } else {
                                 tokio::select! {
                                     biased;
-                                    request = recv_js_request(&mut priority_receiver, &mut request_receiver) => {
+                                    request = recv_js_request_or_shutdown(
+                                        &mut priority_receiver,
+                                        &mut request_receiver,
+                                        &mut shutdown_receiver,
+                                        &mut profile_shutdown_deadline,
+                                    ) => {
                                         match request {
                                             Some(req) => {
                                                 if is_priority_js_request(&req) {
@@ -369,7 +688,12 @@ impl RariRuntime {
                             let received = if event_loop_busy {
                                 tokio::select! {
                                     biased;
-                                    req = recv_js_request(&mut priority_receiver, &mut request_receiver) => Some(req),
+                                    req = recv_js_request_or_shutdown(
+                                        &mut priority_receiver,
+                                        &mut request_receiver,
+                                        &mut shutdown_receiver,
+                                        &mut profile_shutdown_deadline,
+                                    ) => Some(req),
                                     result = utils::v8::run_event_loop_with_error_handling(
                                         &mut js_runtime, "idle drain"
                                     ) => {
@@ -383,10 +707,21 @@ impl RariRuntime {
                                             }
                                         }
                                         None
-                                    }
+                                    },
+                                    () = wait_for_profile_rotation(next_profile_rotation),
+                                        if next_profile_rotation.is_some() => None,
                                 }
                             } else {
-                                Some(recv_js_request(&mut priority_receiver, &mut request_receiver).await)
+                                tokio::select! {
+                                    request = recv_js_request_or_shutdown(
+                                        &mut priority_receiver,
+                                        &mut request_receiver,
+                                        &mut shutdown_receiver,
+                                        &mut profile_shutdown_deadline,
+                                    ) => Some(request),
+                                    () = wait_for_profile_rotation(next_profile_rotation),
+                                        if next_profile_rotation.is_some() => None,
+                                }
                             };
 
                             if let Some(request) = received {
@@ -443,7 +778,31 @@ impl RariRuntime {
                         );
                     }
 
-                    if !continue_processing {
+                    let shutdown_signal =
+                        shutdown_receiver.as_mut().and_then(|receiver| receiver.try_recv().ok());
+                    if let Some(RuntimeShutdownSignal::ServerShutdown { deadline }) = shutdown_signal
+                    {
+                        profile_shutdown_deadline = Some(deadline);
+                    }
+                    let shutdown_requested = shutdown_signal.is_some();
+                    if !continue_processing || shutdown_requested {
+                        // Terminating Deno's handles wakes live worker loops so their profiles flush.
+                        js_runtime
+                            .op_state()
+                            .borrow_mut()
+                            .borrow_mut::<WorkersTable>()
+                            .clear();
+                    }
+
+                    if let Some(profiler) = maybe_cpu_profiler.as_mut() {
+                        if let Some(deadline) = profile_shutdown_deadline {
+                            cpu_profiler::stop_for_shutdown(profiler, deadline);
+                        } else {
+                            cpu_profiler::stop(profiler);
+                        }
+                    }
+
+                    if !continue_processing || shutdown_requested {
                         break;
                     }
 
@@ -451,15 +810,31 @@ impl RariRuntime {
                     {
                         println!("[rari] Restarting JS runtime due to error or forced restart");
                     }
-                    time::sleep(Duration::from_millis(
-                        RUNTIME_QUICK_RESTART_DELAY_MS,
-                    ))
-                    .await;
+                    let should_stop = if let Some(receiver) = shutdown_receiver.as_mut() {
+                        tokio::select! {
+                            _ = receiver.recv() => true,
+                            () = time::sleep(Duration::from_millis(RUNTIME_QUICK_RESTART_DELAY_MS)) => false,
+                        }
+                    } else {
+                        time::sleep(Duration::from_millis(RUNTIME_QUICK_RESTART_DELAY_MS)).await;
+                        false
+                    };
+                    if should_stop {
+                        break;
+                    }
                 }
             });
         });
 
-        Self { request_sender, priority_sender }
+        let profiled_thread = shutdown_sender.map(|shutdown_sender| {
+            register_profiled_runtime_thread(
+                &mut PROFILED_THREADS.lock(),
+                shutdown_sender,
+                join_handle,
+            )
+        });
+
+        Self { request_sender, priority_sender, _profiled_thread: profiled_thread }
     }
 }
 
@@ -1555,10 +1930,7 @@ impl JsRuntimeInterface for RariRuntime {
         script_code: String,
         chunk_sender: mpsc::Sender<Result<Vec<u8>, RariError>>,
     ) -> Pin<Box<dyn Future<Output = Result<(), RariError>> + Send>> {
-        let runtime = Self {
-            request_sender: self.request_sender.clone(),
-            priority_sender: self.priority_sender.clone(),
-        };
+        let runtime = self.clone();
 
         Box::pin(async move {
             let completion = runtime
@@ -1584,10 +1956,7 @@ impl JsRuntimeInterface for RariRuntime {
         request_context: Option<Arc<RequestContext>>,
         access_scope: RequestDataAccessScope,
     ) -> QueueStreamingScriptFuture {
-        let runtime = Self {
-            request_sender: self.request_sender.clone(),
-            priority_sender: self.priority_sender.clone(),
-        };
+        let runtime = self.clone();
 
         Box::pin(async move {
             let (response_sender, response_receiver) = oneshot::channel();
@@ -1622,10 +1991,7 @@ impl JsRuntimeInterface for RariRuntime {
         request_context: Arc<RequestContext>,
         access_scope: RequestDataAccessScope,
     ) -> Pin<Box<dyn Future<Output = Result<(), RariError>> + Send>> {
-        let runtime = Self {
-            request_sender: self.request_sender.clone(),
-            priority_sender: self.priority_sender.clone(),
-        };
+        let runtime = self.clone();
 
         Box::pin(async move {
             let (response_sender, response_receiver) = oneshot::channel();
@@ -1648,10 +2014,7 @@ impl JsRuntimeInterface for RariRuntime {
         &self,
         request_id: &str,
     ) -> Pin<Box<dyn Future<Output = Result<(), RariError>> + Send>> {
-        let runtime = Self {
-            request_sender: self.request_sender.clone(),
-            priority_sender: self.priority_sender.clone(),
-        };
+        let runtime = self.clone();
         let request_id = request_id.to_string();
 
         Box::pin(async move {
@@ -1668,5 +2031,221 @@ impl JsRuntimeInterface for RariRuntime {
                 )
             })?
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc as std_mpsc, time::Duration};
+
+    use deno_core::{JsRuntime, RuntimeOptions};
+
+    use super::{
+        Arc, ProfiledRuntimeThread, ProfiledRuntimeThreadJoin, ProfiledShutdownState, RariRuntime,
+        RuntimeShutdownSignal, mark_server_shutdown_started, owner_drop_shutdown_signal,
+        profile_rotation_deadline, recv_js_request_or_shutdown, request_profiled_runtime_shutdown,
+        start_profile_flush_budget,
+    };
+    use crate::runtime::{
+        cpu_profiler::WorkerProfileRegistry,
+        factory::{lock_v8_runtime_init, runtime_builder::build_js_runtime},
+    };
+
+    #[test]
+    fn profile_rotation_deadline_rejects_unrepresentable_interval() {
+        assert!(profile_rotation_deadline(Duration::from_secs(u64::MAX)).is_none());
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "Test Tokio runtime must initialize")]
+    fn server_shutdown_signal_preserves_profile_admission_deadline() {
+        let runtime = super::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create test Tokio runtime");
+        let (shutdown_sender, shutdown_receiver) = super::mpsc::unbounded_channel();
+        let (priority_sender, mut priority_receiver) = super::mpsc::channel(1);
+        let (request_sender, mut request_receiver) = super::mpsc::channel(1);
+        let deadline = super::Instant::now() + Duration::from_secs(1);
+        let _ = shutdown_sender.send(RuntimeShutdownSignal::ServerShutdown { deadline });
+        let mut shutdown_receiver = Some(shutdown_receiver);
+        let mut received_deadline = None;
+
+        let request = runtime.block_on(recv_js_request_or_shutdown(
+            &mut priority_receiver,
+            &mut request_receiver,
+            &mut shutdown_receiver,
+            &mut received_deadline,
+        ));
+
+        assert!(request.is_none(), "server shutdown should end the request loop");
+        assert_eq!(received_deadline, Some(deadline));
+        drop((priority_sender, request_sender));
+    }
+
+    #[test]
+    fn owner_drop_uses_server_deadline_after_shutdown_is_marked() {
+        let mut state = ProfiledShutdownState::default();
+        let now = super::Instant::now();
+        assert!(matches!(
+            owner_drop_shutdown_signal(&mut state, now),
+            RuntimeShutdownSignal::RuntimeDropped
+        ));
+
+        mark_server_shutdown_started(&mut state);
+        assert_eq!(state.deadline, None, "SIGTERM should not start the flush budget");
+        let after_graceful_drain = now + Duration::from_secs(60);
+        let first = owner_drop_shutdown_signal(&mut state, after_graceful_drain);
+        let second = owner_drop_shutdown_signal(&mut state, after_graceful_drain);
+        let deadlines = [first, second].map(|signal| match signal {
+            RuntimeShutdownSignal::ServerShutdown { deadline } => Some(deadline),
+            RuntimeShutdownSignal::RuntimeDropped => None,
+        });
+
+        assert_eq!(deadlines[0], deadlines[1]);
+        assert_eq!(
+            deadlines[0],
+            Some(after_graceful_drain + super::PROFILED_RUNTIME_SHUTDOWN_TIMEOUT)
+        );
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "Runtime shutdown signal must be delivered")]
+    fn owner_drop_after_shutdown_allows_new_workers_to_finish_during_drain() {
+        let mut js_runtime = {
+            let _init_guard = lock_v8_runtime_init();
+            JsRuntime::new(RuntimeOptions::default())
+        };
+        let mut state = ProfiledShutdownState::default();
+        let now = super::Instant::now();
+        mark_server_shutdown_started(&mut state);
+        let (shutdown_sender, mut shutdown_receiver) = super::mpsc::unbounded_channel();
+        let worker_registry = Arc::new(parking_lot::Mutex::new(WorkerProfileRegistry::default()));
+        let owner_drop_registry = Arc::clone(&worker_registry);
+
+        request_profiled_runtime_shutdown(&shutdown_sender, &mut state, now, |deadline| {
+            assert!(matches!(
+                shutdown_receiver.try_recv(),
+                Err(super::mpsc::error::TryRecvError::Empty)
+            ));
+            owner_drop_registry.lock().set_admission_deadline(deadline);
+        });
+
+        let signal = shutdown_receiver.try_recv().expect("receive runtime shutdown signal");
+        let signal_deadline = match signal {
+            RuntimeShutdownSignal::ServerShutdown { deadline } => Some(deadline),
+            RuntimeShutdownSignal::RuntimeDropped => None,
+        };
+        assert_eq!(state.deadline, signal_deadline);
+        assert!(signal_deadline.is_some(), "owner drop should preserve the server flush deadline");
+
+        let late_termination =
+            worker_registry.lock().register(1, js_runtime.v8_isolate().thread_safe_handle());
+        assert!(
+            late_termination.is_none(),
+            "an owner-drop admission deadline must not terminate workers created during drain"
+        );
+    }
+
+    #[test]
+    fn final_profile_flush_budget_starts_after_graceful_drain() {
+        let now = super::Instant::now();
+        let prior_deadline = now + Duration::from_secs(1);
+        let after_graceful_drain = now + Duration::from_secs(60);
+        let mut state =
+            ProfiledShutdownState { server_shutdown_started: true, deadline: Some(prior_deadline) };
+        let mut worker_deadline = None;
+
+        let deadline = start_profile_flush_budget(&mut state, after_graceful_drain, |deadline| {
+            worker_deadline = Some(deadline);
+        });
+
+        assert_eq!(deadline, after_graceful_drain + super::PROFILED_RUNTIME_SHUTDOWN_TIMEOUT);
+        assert_eq!(state.deadline, Some(deadline));
+        assert_eq!(worker_deadline, Some(deadline));
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "The spinning isolate must finish for test cleanup")]
+    fn dropping_profiled_runtime_is_nonblocking_and_shutdown_is_bounded() {
+        let (started_sender, started_receiver) = std_mpsc::channel();
+        let (finished_sender, finished_receiver) = std_mpsc::channel();
+        let (shutdown_sender, shutdown_receiver) = super::mpsc::unbounded_channel();
+        let join_handle = super::thread::spawn(move || {
+            let runtime = super::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build test Tokio runtime");
+            runtime.block_on(async move {
+                let _shutdown_receiver = shutdown_receiver;
+                let (mut js_runtime, _) = build_js_runtime(None).expect("build test JS runtime");
+                started_sender.send(()).expect("notify that the isolate is initialized");
+                js_runtime
+                    .execute_script(
+                        "spinning_isolate.js",
+                        "const stopAt = Date.now() + 800; while (Date.now() < stopAt) {}",
+                    )
+                    .expect("spin the isolate until the test observes the drop");
+            });
+            finished_sender.send(()).expect("notify that the isolate has finished");
+        });
+        started_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("JS runtime should initialize");
+        super::thread::sleep(Duration::from_millis(100));
+
+        let profiled_thread =
+            Arc::new(ProfiledRuntimeThread { shutdown_sender: shutdown_sender.clone() });
+        let (request_sender, _) = super::mpsc::channel(1);
+        let (priority_sender, _) = super::mpsc::channel(1);
+        let runtime = RariRuntime {
+            request_sender,
+            priority_sender,
+            _profiled_thread: Some(profiled_thread),
+        };
+        let started_at = super::Instant::now();
+        drop(runtime);
+
+        assert!(
+            started_at.elapsed() < Duration::from_millis(100),
+            "dropping a runtime waited for its spinning isolate: {:?}",
+            started_at.elapsed(),
+        );
+
+        let shutdown_started_at = super::Instant::now();
+        super::shutdown_profiled_threads(
+            vec![ProfiledRuntimeThreadJoin { shutdown_sender, join_handle }],
+            super::Instant::now() + Duration::from_millis(150),
+        );
+        assert!(
+            shutdown_started_at.elapsed() < Duration::from_millis(300),
+            "profiled runtime shutdown exceeded its deadline: {:?}",
+            shutdown_started_at.elapsed(),
+        );
+        finished_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the spinning isolate should finish after the shutdown deadline");
+    }
+
+    #[test]
+    fn registering_rebuilt_profiled_runtimes_reaps_finished_threads() {
+        let mut threads = Vec::new();
+
+        for _ in 0..8 {
+            let join_handle = super::thread::spawn(|| {});
+            while !join_handle.is_finished() {
+                super::thread::yield_now();
+            }
+            let (shutdown_sender, _shutdown_receiver) = super::mpsc::unbounded_channel();
+            let profiled_thread =
+                super::register_profiled_runtime_thread(&mut threads, shutdown_sender, join_handle);
+            drop(profiled_thread);
+
+            assert_eq!(
+                threads.len(),
+                1,
+                "a completed runtime thread should be reaped before the next rebuild",
+            );
+        }
     }
 }

@@ -111,6 +111,16 @@ rari delivers exceptional performance that significantly outperforms traditional
 
 All benchmarks are reproducible. See [benchmarks/](https://github.com/rari-build/benchmarks) for methodology and tools.
 
+### V8 CPU profiles
+
+Set `RARI_CPU_PROFILE_DIR` to an existing writable directory before starting rari to record CPU profiles of its SSR JavaScript isolates:
+
+```bash
+RARI_CPU_PROFILE_DIR=/var/tmp/rari-profiles RARI_CPU_PROFILE_INTERVAL_SECS=60 rari
+```
+
+Each isolate writes uniquely named `.cpuprofile` files that open in Chrome DevTools under **Performance**. Set `RARI_CPU_PROFILE_INTERVAL_SECS` to a positive number to rotate SSR isolate profiles while the server is running; each interval writes the current profile and starts a new one. At a 60-second interval, each SSR isolate can produce 1,440 files per day. Rari keeps the 10 newest profiles per SSR pool slot, including files from replaced runtimes, and deletes older files after a successful write; worker profiles share a separate 10-file retention limit. Without the interval setting, profiles are written when their isolates shut down. Worker profiles are written when their worker exits. If the directory is missing or not writable, rari logs an error, disables CPU profiling, and continues serving requests. Profiling is disabled when `RARI_CPU_PROFILE_DIR` is unset.
+
 ## Contributing
 
 We welcome contributions! Here's how you can help:

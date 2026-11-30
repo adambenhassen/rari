@@ -1,15 +1,18 @@
 use std::{
+    env, fs,
     future::{Future, pending},
     pin::Pin,
+    process,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use parking_lot::RwLock;
 use rari_error::RariError;
+use rustc_hash::FxHashSet;
 use serde_json::{Value, json};
 use tokio::{
     sync::{Mutex as AsyncMutex, Notify, mpsc},
@@ -19,7 +22,10 @@ use tokio::{
 
 use super::*;
 use crate::{
-    runtime::factory::interface::QueueStreamingScriptFuture,
+    runtime::{
+        cpu_profiler,
+        factory::{interface::QueueStreamingScriptFuture, shutdown_profiled_runtimes},
+    },
     server::middleware::request_context::RequestContext,
 };
 
@@ -186,7 +192,7 @@ fn wrap_runtimes(
 }
 
 fn counting_runtime_factory() -> RuntimeFactory {
-    Arc::new(|| {
+    Arc::new(|_| {
         Arc::new(CountingRuntime::new(Arc::new(AtomicUsize::new(0)))) as Arc<dyn JsRuntimeInterface>
     })
 }
@@ -213,6 +219,66 @@ fn pool_from_runtimes(
         heal_after_ms,
         post_rebuild_hook: parking_lot::RwLock::new(None),
     })
+}
+
+#[test]
+#[expect(clippy::expect_used, reason = "Profiled runtime pool fixture must be writable")]
+fn separate_profiled_pools_keep_retention_groups_isolated() {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let profile_dir =
+        env::temp_dir().join(format!("rari-pool-profile-retention-{}-{timestamp}", process::id()));
+    fs::create_dir(&profile_dir).expect("create profile fixture directory");
+    let request_pool = JsRuntimePool::with_runtime_factory(
+        1,
+        Arc::new(RoundRobinStrategy),
+        DEFAULT_TIMEOUT_MS,
+        HEAL_DISABLED,
+        runtime_factory_with_profile_config(
+            None,
+            Some(cpu_profiler::profile_config_for_test(profile_dir.clone())),
+            1,
+        ),
+    )
+    .expect("create profile-enabled request pool");
+    let cache_warmup_pool = JsRuntimePool::with_runtime_factory(
+        1,
+        Arc::new(RoundRobinStrategy),
+        DEFAULT_TIMEOUT_MS,
+        HEAL_DISABLED,
+        runtime_factory_with_profile_config(
+            None,
+            Some(cpu_profiler::profile_config_for_test(profile_dir.clone())),
+            1,
+        ),
+    )
+    .expect("create profile-enabled cache-warmup pool");
+
+    for _ in 0..(cpu_profiler::profile_retention_count_for_test() + 3) {
+        request_pool.rebuild_slot_held(0).expect("rebuild request pool slot");
+        cache_warmup_pool.rebuild_slot_held(0).expect("rebuild cache-warmup pool slot");
+    }
+
+    drop((request_pool, cache_warmup_pool));
+    shutdown_profiled_runtimes();
+    assert!(cpu_profiler::wait_for_profile_writes_until(Instant::now() + Duration::from_secs(2)));
+
+    let retained_profiles: Vec<_> = fs::read_dir(&profile_dir)
+        .expect("read retained profiles")
+        .map(|entry| entry.expect("read profile entry").path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "cpuprofile"))
+        .collect();
+    assert_eq!(
+        retained_profiles.len(),
+        2 * cpu_profiler::profile_retention_count_for_test(),
+        "each pool must retain its own newest profiles"
+    );
+    let groups: FxHashSet<_> = retained_profiles
+        .iter()
+        .filter_map(|path| path.file_name()?.to_str()?.split_once("rari-ssr-")?.1.split('-').next())
+        .collect();
+    assert_eq!(groups.len(), 2, "pool retention prefixes must be distinct");
+
+    fs::remove_dir_all(&profile_dir).expect("remove profile fixture directory");
 }
 
 fn build_pool_with_counters(size: usize) -> (Arc<JsRuntimePool>, Vec<Arc<AtomicUsize>>) {
@@ -335,7 +401,7 @@ async fn probe_and_heal_rebuilds_and_re_admits_when_probe_fails() -> Result<(), 
     let rebuilds_for_factory = Arc::clone(&rebuilds);
     let pool = Arc::new(JsRuntimePool {
         runtimes: wrap_runtimes(vec![Arc::clone(&original)]),
-        runtime_factory: Arc::new(move || {
+        runtime_factory: Arc::new(move |_| {
             rebuilds_for_factory.fetch_add(1, Ordering::SeqCst);
             Arc::new(CountingRuntime::new(Arc::new(AtomicUsize::new(0))))
                 as Arc<dyn JsRuntimeInterface>
@@ -373,7 +439,7 @@ async fn probe_and_heal_keeps_unhealthy_when_rebuild_still_fails() -> Result<(),
 
     let pool = Arc::new(JsRuntimePool {
         runtimes: wrap_runtimes(vec![Arc::new(runtime)]),
-        runtime_factory: Arc::new(|| {
+        runtime_factory: Arc::new(|_| {
             let rebuilt = CountingRuntime::new(Arc::new(AtomicUsize::new(0)));
             rebuilt.fail_script.store(true, Ordering::SeqCst);
             Arc::new(rebuilt) as Arc<dyn JsRuntimeInterface>
@@ -1237,7 +1303,7 @@ async fn with_request_context_returns_cleanup_error_and_quarantines() {
     let rebuilds_for_factory = Arc::clone(&rebuilds);
     let pool = Arc::new(JsRuntimePool {
         runtimes: wrap_runtimes(vec![runtime]),
-        runtime_factory: Arc::new(move || {
+        runtime_factory: Arc::new(move |_| {
             rebuilds_for_factory.fetch_add(1, Ordering::SeqCst);
             Arc::new(CountingRuntime::new(Arc::new(AtomicUsize::new(0))))
                 as Arc<dyn JsRuntimeInterface>

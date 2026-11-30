@@ -145,7 +145,7 @@ tikv-jemallocator = { version = "0.7", optional = true, features = [
 tikv-jemalloc-ctl = { version = "0.7", optional = true, features = ["stats"] }
 jemalloc_pprof = { version = "0.9", optional = true, features = ["symbolize"] }
 backtrace = { version = "0.3", optional = true }
-nix = { workspace = true, features = ["term"] }
+nix = { workspace = true, features = ["signal", "term"] }
 rustyline = { workspace = true }
 sys_traits = { workspace = true }
 

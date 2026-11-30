@@ -35,7 +35,9 @@ use super::{
     ExtensionOptions, ExtensionTrait, lazy, node::resolvers::Resolver,
     web::PermissionsContainer as WebPermissionsContainer,
 };
-use crate::runtime::{factory::lock_v8_runtime_init, module_loader::RariModuleLoader};
+use crate::runtime::{
+    cpu_profiler, factory::lock_v8_runtime_init, module_loader::RariModuleLoader,
+};
 
 type WorkerHostOptions = (Arc<CreateWebWorkerCb>, Option<Arc<FormatJsErrorFn>>);
 
@@ -300,10 +302,12 @@ fn create_web_worker_callback(options: WebWorkerCallbackOptions) -> Arc<CreateWe
             bundle_provider: None,
         };
 
+        let maybe_cpu_prof_config = cpu_profiler::config_from_env();
         let options = WebWorkerOptions {
             name: args.name,
             main_module: args.main_module.clone(),
             worker_id: args.worker_id,
+            // The guard stops this profiler on runtime drop, including forced termination.
             maybe_cpu_prof_config: None,
             bootstrap: BootstrapOptions {
                 deno_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -356,6 +360,12 @@ fn create_web_worker_callback(options: WebWorkerCallbackOptions) -> Arc<CreateWe
             residual_lazy_esm_sources: &[],
         };
         let _init_guard = lock_v8_runtime_init();
-        WebWorker::bootstrap_from_options(services, options)
+        let (mut worker, handle) = WebWorker::bootstrap_from_options(services, options);
+        if let Some(config) = maybe_cpu_prof_config.as_ref() {
+            let worker_profile_guard =
+                cpu_profiler::worker_profile_started(&mut worker.js_runtime, config);
+            worker.js_runtime.op_state().borrow_mut().put(worker_profile_guard);
+        }
+        (worker, handle)
     })
 }

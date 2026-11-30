@@ -5,6 +5,7 @@ use rustc_hash::FxHashMap;
 use serde_json::Value;
 use tokio::sync::mpsc::{Sender, UnboundedReceiver};
 
+pub(crate) mod cpu_profiler;
 pub mod ext;
 pub mod factory;
 pub mod module_loader;

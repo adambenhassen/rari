@@ -33,7 +33,7 @@ use crate::server::profiling::{
 use crate::{
     RscHtmlRenderer, RscRenderer,
     rendering::{base::ResourceLimits, layout::LayoutRenderer},
-    runtime::JsExecutionRuntime,
+    runtime::{JsExecutionRuntime, factory::mark_server_shutdown_after},
     server::{
         actions::{handle_page_server_action, handle_server_action},
         cache::{handler::CacheHandlerRegistry, response, warmup},
@@ -516,6 +516,7 @@ impl Server {
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), RariError> {
         self.display_startup_message();
+        let shutdown = mark_server_shutdown_after(shutdown);
 
         // Disable Nagle so the final streaming chunk is not delayed ~20–40ms waiting
         // for a delayed ACK (classic last-byte tax on short responses / localhost).

@@ -15,7 +15,8 @@ pub use interface::JsRuntimeInterface;
 pub use pool::{
     JsRuntimePool, LeasedRequestRuntime, PooledRuntime, PostRebuildHook, StreamingSlotGuard,
 };
-pub use runtime::RariRuntime;
+pub(crate) use runtime::mark_server_shutdown_after;
+pub use runtime::{RariRuntime, shutdown_profiled_runtimes};
 #[cfg(test)]
 pub(crate) use runtime_builder::initialize_js_runtime;
 use rustc_hash::FxHashMap;

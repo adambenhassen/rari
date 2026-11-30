@@ -5,10 +5,13 @@ use std::{
 };
 
 use clap::{Arg, ArgAction, Command};
-use rari::server::{
-    Server,
-    config::{Config, Mode},
-    image::{ImageConfig, ImageOptimizer, scan_for_image_usage},
+use rari::{
+    runtime::factory::shutdown_profiled_runtimes,
+    server::{
+        Server,
+        config::{Config, Mode},
+        image::{ImageConfig, ImageOptimizer, scan_for_image_usage},
+    },
 };
 use rari_error::RariError;
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
@@ -48,7 +51,9 @@ async fn main() -> Result<(), Box<dyn error::Error + Send + Sync>> {
         e
     })?;
 
-    server.start_with_shutdown(setup_shutdown_signal()).await.map_err(|e| {
+    let served = server.start_with_shutdown(setup_shutdown_signal()).await;
+    shutdown_profiled_runtimes();
+    served.map_err(|e| {
         tracing::error!("Server error: {}", e);
         e
     })?;

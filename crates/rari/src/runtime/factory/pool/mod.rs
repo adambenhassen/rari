@@ -38,7 +38,10 @@ pub use lease::LeasedRequestRuntime;
 pub use strategy::{PickStrategy, RoundRobinStrategy};
 
 use super::interface::JsRuntimeInterface;
-use crate::server::middleware::request_context::{RequestContext, RequestDataAccessScope};
+use crate::{
+    runtime::cpu_profiler,
+    server::middleware::request_context::{RequestContext, RequestDataAccessScope},
+};
 
 /// Default wall-clock timeout for pool-wrapped JS ops (`execute_script`,
 /// `broadcast_script`, request-context helpers, etc.).
@@ -92,8 +95,8 @@ pub(crate) fn parse_timeout_ms_value(value: Option<&str>) -> u64 {
     }
 }
 
-/// Creates a fresh isolate when heal rebuilds a quarantined slot.
-pub type RuntimeFactory = Arc<dyn Fn() -> Arc<dyn JsRuntimeInterface> + Send + Sync>;
+/// Creates a fresh isolate for a slot; its profile group stays stable across rebuilds.
+pub type RuntimeFactory = Arc<dyn Fn(usize) -> Arc<dyn JsRuntimeInterface> + Send + Sync>;
 
 /// Decrements a slot's soft stream load when dropped.
 pub struct StreamingSlotGuard {
@@ -192,6 +195,19 @@ impl JsRuntimePool {
         timeout_ms: u64,
         heal_after_ms: u64,
     ) -> Result<Arc<Self>, RariError> {
+        let profile_config = cpu_profiler::config_from_env();
+        let runtime_factory =
+            runtime_factory_with_profile_config(env_vars, profile_config, pool_size);
+        Self::with_runtime_factory(pool_size, strategy, timeout_ms, heal_after_ms, runtime_factory)
+    }
+
+    fn with_runtime_factory(
+        pool_size: usize,
+        strategy: Arc<dyn PickStrategy>,
+        timeout_ms: u64,
+        heal_after_ms: u64,
+        runtime_factory: RuntimeFactory,
+    ) -> Result<Arc<Self>, RariError> {
         if pool_size == 0 {
             return Err(RariError::configuration(
                 "JS runtime pool size must be at least 1".to_string(),
@@ -203,12 +219,8 @@ impl JsRuntimePool {
             ));
         }
 
-        let runtime_factory: RuntimeFactory = Arc::new(move || {
-            Arc::new(RariRuntime::new(env_vars.clone())) as Arc<dyn JsRuntimeInterface>
-        });
-
         let runtimes: Vec<RwLock<Arc<dyn JsRuntimeInterface>>> =
-            (0..pool_size).map(|_| RwLock::new(runtime_factory())).collect();
+            (0..pool_size).map(|slot_index| RwLock::new(runtime_factory(slot_index))).collect();
 
         let healthy = runtimes.iter().map(|_| AtomicBool::new(true)).collect();
         let unhealthy_since_ms = runtimes.iter().map(|_| AtomicU64::new(0)).collect();
@@ -445,7 +457,7 @@ impl JsRuntimePool {
                 "Cannot rebuild JS runtime pool slot {idx}: out of range"
             )));
         }
-        let replacement = (self.runtime_factory)();
+        let replacement = (self.runtime_factory)(idx);
         let installed = Arc::clone(&replacement);
         if !self.replace_runtime_at(idx, replacement) {
             return Err(RariError::js_runtime(format!(
@@ -871,4 +883,24 @@ impl JsRuntimePool {
         .await
         .map_err(|e| RariError::js_runtime(format!("with_request_context task join failed: {e}")))?
     }
+}
+
+fn runtime_factory_with_profile_config(
+    env_vars: Option<FxHashMap<String, String>>,
+    profile_config: Option<cpu_profiler::CpuProfileConfig>,
+    pool_size: usize,
+) -> RuntimeFactory {
+    // Allocate one unique retention group per slot and keep it in the factory for rebuilds.
+    let profile_group_ids: Vec<_> = if profile_config.is_some() {
+        (0..pool_size).map(|_| cpu_profiler::next_profile_group_id()).collect()
+    } else {
+        vec![0; pool_size]
+    };
+    Arc::new(move |slot_index| {
+        Arc::new(RariRuntime::new_with_profile_config(
+            env_vars.clone(),
+            profile_group_ids[slot_index],
+            profile_config.clone(),
+        )) as Arc<dyn JsRuntimeInterface>
+    })
 }
