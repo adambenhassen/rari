@@ -174,17 +174,17 @@ test('combined cleanup and diagnostic inputs fail validation and skip deletion',
 })
 
 test('cross-compiles ARM64 on rari and serializes it after x64', () => {
-  assert.match(buildJob, /runs-on: rari/)
+  assert.match(buildJob, /runs-on: \[rari, mem-8g\]/)
   assert.match(buildJob, /- arch: x64/)
   assert.doesNotMatch(buildJob, /arch: arm64/)
   const runnerLabels = [...workflow.matchAll(/^\s*runs-on:\s*(.*)$/gm)].map(match => match[1])
   assert.ok(runnerLabels.length > 0, 'Workflow must declare its runner labels')
   assert.ok(
-    runnerLabels.every(label => label === 'rari'),
-    `Every workflow job must use the rari runner: ${runnerLabels.join(', ')}`,
+    runnerLabels.every(label => /^\[rari, mem-(?:1|2|4|8)g\]$/.test(label)),
+    `Every workflow job must use the rari runner and one supported memory tier: ${runnerLabels.join(', ')}`,
   )
 
-  assert.match(arm64BuildJob, /runs-on: rari/)
+  assert.match(arm64BuildJob, /runs-on: \[rari, mem-8g\]/)
   assert.match(arm64BuildJob, /needs: build/)
   assert.match(arm64BuildJob, /- arch: arm64/)
   assert.doesNotMatch(arm64BuildJob, /arch: x64/)
@@ -467,7 +467,11 @@ test('routes operational fork-build jobs through rari without adding a concurren
     'validate-release-request',
     'delete-test-release',
   ]) {
-    assert.match(jobBlock(name), /runs-on: rari/, `${name} must use the rari runner`)
+    assert.match(
+      jobBlock(name),
+      /runs-on: \[rari, mem-(?:1|2|4|8)g\]/,
+      `${name} must use the rari runner and a supported memory tier`,
+    )
   }
 
   assert.doesNotMatch(workflow, /^\s*concurrency:/m)

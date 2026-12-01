@@ -14,7 +14,7 @@ concurrency:
 jobs:
   check:
     name: rari checks
-    runs-on: rari
+    runs-on: [rari, mem-8g]
     timeout-minutes: 90
     permissions:
       contents: read
@@ -66,6 +66,12 @@ jobs:
 
       - name: Install JavaScript dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Test Gitea runner memory tiers
+        run: node --test .github/scripts/check-runner-memory.test.mjs
+
+      - name: Check Gitea runner memory tiers
+        run: node .github/scripts/check-runner-memory.mjs
 
       - name: Bundle React ESM vendor files
         run: pnpm --filter @rari/bundle-react-esm bundle

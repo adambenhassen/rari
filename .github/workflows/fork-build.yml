@@ -28,7 +28,7 @@ jobs:
   validate-release-request:
     if: ${{ inputs.delete_test_release != true && inputs.delete_test_release != 'true' && inputs.diagnose_snapshot_profiles != true && inputs.diagnose_snapshot_profiles != 'true' }}
     name: Validate release request
-    runs-on: rari
+    runs-on: [rari, mem-4g]
     timeout-minutes: 5
     permissions:
       contents: read
@@ -51,7 +51,7 @@ jobs:
   build:
     needs: validate-release-request
     name: Build Linux release (${{ matrix.arch }})
-    runs-on: rari
+    runs-on: [rari, mem-8g]
     timeout-minutes: 175
     strategy:
       matrix:
@@ -349,7 +349,7 @@ jobs:
     needs: build
     if: ${{ inputs.delete_test_release != true && inputs.delete_test_release != 'true' && inputs.diagnose_snapshot_profiles != true && inputs.diagnose_snapshot_profiles != 'true' }}
     name: Build Linux release (${{ matrix.arch }})
-    runs-on: rari
+    runs-on: [rari, mem-8g]
     timeout-minutes: 175
     strategy:
       matrix:
@@ -679,7 +679,7 @@ jobs:
   check-snapshot-profile-diagnostic:
     if: ${{ (inputs.diagnose_snapshot_profiles == true || inputs.diagnose_snapshot_profiles == 'true') && inputs.delete_test_release != true && inputs.delete_test_release != 'true' }}
     name: 'check: snapshot-profile-diagnostic'
-    runs-on: rari
+    runs-on: [rari, mem-4g]
     timeout-minutes: 120
     permissions:
       contents: read
@@ -804,7 +804,7 @@ jobs:
     if: ${{ inputs.delete_test_release != true && inputs.delete_test_release != 'true' && inputs.diagnose_snapshot_profiles != true && inputs.diagnose_snapshot_profiles != 'true' && github.ref == 'refs/heads/fork/main' }}
     name: Publish Linux release
     needs: [build, build-arm64, validate-release-request]
-    runs-on: rari
+    runs-on: [rari, mem-1g]
     timeout-minutes: 30
     permissions:
       contents: write
@@ -888,7 +888,7 @@ jobs:
   validate-cleanup-ref:
     if: ${{ inputs.delete_test_release == true || inputs.delete_test_release == 'true' }}
     name: Validate cleanup source ref
-    runs-on: rari
+    runs-on: [rari, mem-4g]
     timeout-minutes: 5
     permissions:
       contents: read
@@ -912,7 +912,7 @@ jobs:
     if: ${{ (inputs.delete_test_release == true || inputs.delete_test_release == 'true') && inputs.diagnose_snapshot_profiles != true && inputs.diagnose_snapshot_profiles != 'true' && github.ref == 'refs/heads/fork/main' }}
     name: Delete test release
     needs: validate-cleanup-ref
-    runs-on: rari
+    runs-on: [rari, mem-4g]
     timeout-minutes: 30
     permissions:
       contents: write

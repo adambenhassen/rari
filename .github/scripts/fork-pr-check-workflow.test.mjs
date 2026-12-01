@@ -5,7 +5,7 @@ import test from 'node:test'
 const workflow = await readFile(new URL('../workflows/fork-pr-check.yml', import.meta.url), 'utf8')
 
 test('uses the rari runner while keeping per-PR concurrency unchanged', () => {
-  assert.match(workflow, /^    runs-on: rari$/m)
+  assert.match(workflow, /^    runs-on: \[rari, mem-8g\]$/m)
   assert.match(
     workflow,
     /concurrency:\n  group: \$\{\{ github\.workflow \}\}-\$\{\{ github\.event\.pull_request\.number \}\}\n  cancel-in-progress: true/,
@@ -23,6 +23,15 @@ test('job environment keys are unique', () => {
 
   assert.ok(keys.length > 0, 'Missing job environment keys')
   assert.equal(new Set(keys).size, keys.length, 'Job environment keys must be unique')
+})
+
+test('installs JavaScript dependencies before the YAML-backed memory guard', () => {
+  const installPosition = workflow.indexOf('      - name: Install JavaScript dependencies')
+  const memoryTestPosition = workflow.indexOf('      - name: Test Gitea runner memory tiers')
+
+  assert.ok(installPosition !== -1, 'Missing JavaScript dependency installation')
+  assert.ok(memoryTestPosition !== -1, 'Missing runner memory tier test')
+  assert.ok(installPosition < memoryTestPosition, 'Memory tier checks need the YAML package')
 })
 
 test('uses hash-addressed APT indexes with retries before package installation', () => {
