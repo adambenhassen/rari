@@ -52,7 +52,7 @@ fn v8_runtime_init_held_by_current_thread() -> bool {
 }
 
 #[cfg(test)]
-pub(super) fn assert_v8_runtime_init_held_by_current_thread() {
+pub(crate) fn assert_v8_runtime_init_held_by_current_thread() {
     assert!(
         v8_runtime_init_held_by_current_thread(),
         "JsRuntime::new must run under the shared init lock on this thread"

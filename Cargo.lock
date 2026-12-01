@@ -3020,6 +3020,7 @@ dependencies = [
  "base64 0.22.1",
  "boxed_error",
  "color-print",
+ "deno_ast",
  "deno_bundle_runtime",
  "deno_cache",
  "deno_canvas",

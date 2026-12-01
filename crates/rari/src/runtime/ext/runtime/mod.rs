@@ -35,6 +35,8 @@ use super::{
     ExtensionOptions, ExtensionTrait, lazy, node::resolvers::Resolver,
     web::PermissionsContainer as WebPermissionsContainer,
 };
+#[cfg(test)]
+use crate::runtime::factory::assert_v8_runtime_init_held_by_current_thread;
 use crate::runtime::{
     cpu_profiler, factory::lock_v8_runtime_init, module_loader::RariModuleLoader,
 };
@@ -331,7 +333,7 @@ fn create_web_worker_callback(options: WebWorkerCallbackOptions) -> Arc<CreateWe
                 serve_port: None,
                 serve_host: None,
                 otel_config: OtelConfig::default(),
-                close_on_idle: false,
+                close_on_idle: args.close_on_idle,
                 no_legacy_abort: false,
                 is_standalone: false,
                 auto_serve: false,
@@ -347,7 +349,7 @@ fn create_web_worker_callback(options: WebWorkerCallbackOptions) -> Arc<CreateWe
             stdio: options.stdio.clone(),
             cache_storage_dir: None,
             trace_ops: None,
-            close_on_idle: false,
+            close_on_idle: args.close_on_idle,
             maybe_worker_metadata: args.maybe_worker_metadata,
             maybe_main_module_blob: args.maybe_main_module_blob,
             maybe_coverage_dir: None,
@@ -360,6 +362,8 @@ fn create_web_worker_callback(options: WebWorkerCallbackOptions) -> Arc<CreateWe
             residual_lazy_esm_sources: &[],
         };
         let _init_guard = lock_v8_runtime_init();
+        #[cfg(test)]
+        assert_v8_runtime_init_held_by_current_thread();
         let (mut worker, handle) = WebWorker::bootstrap_from_options(services, options);
         if let Some(config) = maybe_cpu_prof_config.as_ref() {
             let worker_profile_guard =

@@ -174,6 +174,100 @@ mod tests {
     use tokio::runtime::Builder;
 
     use super::{build_js_runtime, initialize_js_runtime};
+    use crate::runtime::factory::executor::execute_as_script;
+
+    // Worker bootstrap runs without a startup snapshot and blocks the parent thread while it
+    // transpiles the extension sources, which exceeds the default script timeout in debug builds.
+    const WORKER_BOOTSTRAP_TIMEOUT_MS: u64 = 120_000;
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "Worker startup and completion are the behavior under test"
+    )]
+    async fn node_worker_threads_worker_receives_message_after_idle_period() {
+        let (mut runtime, module_loader) =
+            build_js_runtime(None).expect("build snapshot-backed JS runtime");
+        let result = execute_as_script(
+            &mut runtime,
+            &module_loader,
+            "worker_threads_test.js",
+            r#"
+                import("node:worker_threads").then(({ Worker }) =>
+                    new Promise((resolve, reject) => {
+                        const worker = new Worker(
+                            `
+                                const { parentPort } = require("node:worker_threads");
+                                const echo = (value) => {
+                                    if (value === "close") {
+                                        parentPort.off("message", echo);
+                                        return;
+                                    }
+                                    parentPort.postMessage(value);
+                                };
+                                parentPort.on("message", echo);
+                            `,
+                            { eval: true },
+                        );
+                        const echoes = [];
+                        let idleMessageTimeout;
+                        let exitTimeout;
+                        let settled = false;
+                        const clearTimeouts = () => {
+                            clearTimeout(exitTimeout);
+                            clearTimeout(idleMessageTimeout);
+                        };
+                        const fail = (error) => {
+                            if (settled) return;
+                            settled = true;
+                            clearTimeouts();
+                            worker.terminate().then(() => reject(error), reject);
+                        };
+                        exitTimeout = setTimeout(() => {
+                            fail(new Error("worker did not exit naturally after echoing both messages"));
+                        }, 10_000);
+                        worker.on("message", (value) => {
+                            const expected = echoes.length === 0 ? "first message" : "second message";
+                            if (value !== expected) {
+                                fail(new Error(`worker echoed ${value} instead of ${expected}`));
+                                return;
+                            }
+                            echoes.push(value);
+                            if (echoes.length === 1) {
+                                idleMessageTimeout = setTimeout(() => {
+                                    worker.postMessage("second message");
+                                }, 500);
+                                return;
+                            }
+                            worker.postMessage("close");
+                        });
+                        worker.once("error", fail);
+                        worker.once("exit", (exitCode) => {
+                            clearTimeouts();
+                            if (settled) return;
+                            settled = true;
+                            resolve({
+                                echoes,
+                                exitCode,
+                            });
+                        });
+                        worker.postMessage("first message");
+                    })
+                );
+            "#,
+            WORKER_BOOTSTRAP_TIMEOUT_MS,
+        )
+        .await
+        .expect("worker should echo a second message after an idle period and exit naturally");
+
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "echoes": ["first message", "second message"],
+                "exitCode": 0,
+            })
+        );
+    }
 
     #[test]
     #[expect(

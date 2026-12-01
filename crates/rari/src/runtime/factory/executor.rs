@@ -267,7 +267,7 @@ async fn execute_as_module(
     Ok(Value::Null)
 }
 
-async fn execute_as_script(
+pub(super) async fn execute_as_script(
     runtime: &mut JsRuntime,
     module_loader: &Rc<RariModuleLoader>,
     script_name: &str,
