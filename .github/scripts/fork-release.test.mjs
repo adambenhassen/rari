@@ -74,7 +74,10 @@ test('builds both release architectures on rari and publishes combined assets', 
   )
 
   const arm64Sysroot = buildStep(arm64Build, 'Prepare ARM64 sysroot')
-  assert.match(arm64Sysroot, /docker create --platform linux\/arm64 node:24-trixie-slim/)
+  assert.match(
+    arm64Sysroot,
+    /docker create --name "\$arm64_sysroot_container_name" --platform linux\/arm64 node:24-trixie-slim/,
+  )
   assert.match(arm64Sysroot, /APT::Architecture=arm64/)
   assert.match(arm64Sysroot, /Dir::State::status=\$sysroot\/var\/lib\/dpkg\/status/)
   assert.match(
@@ -140,7 +143,7 @@ test('builds both release architectures on rari and publishes combined assets', 
     'Smoke-test packaged Linux x64 binary on the production base image',
   )
   assert.match(x64SmokeTest, /if: matrix\.arch == 'x64'/)
-  assert.match(x64SmokeTest, /docker create --platform linux\/amd64/)
+  assert.match(x64SmokeTest, /docker create --name "\$smoke_container" --platform linux\/amd64/)
   assert.match(x64SmokeTest, /rari-linux-x64-\$\{VERSION\}\.tgz/)
   assert.match(x64SmokeTest, /cat \/tmp\/rari-x64-smoke\.log/)
   assert.match(x64SmokeTest, /\/tmp\/rari-package\/bin\/rari --mode production/)

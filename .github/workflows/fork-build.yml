@@ -276,10 +276,19 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          smoke_container="$(docker create --platform linux/amd64 \
-            node:24-trixie-slim node -e 'setInterval(() => {}, 60000)')"
+          : "${GITHUB_RUN_ID:?Gitea must provide GITHUB_RUN_ID for smoke container names}"
+          : "${GITHUB_RUN_ATTEMPT:?Gitea must provide GITHUB_RUN_ATTEMPT for smoke container names}"
+          : "${GITHUB_JOB:?Gitea must provide GITHUB_JOB for smoke container names}"
+          smoke_container="rari-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}-${{ matrix.arch }}"
+          docker create --name "$smoke_container" --platform linux/amd64 \
+            node:24-trixie-slim node -e 'setInterval(() => {}, 60000)'
           cleanup() {
-            docker rm --force "$smoke_container" >/dev/null 2>&1 || true
+            local status=$?
+            if ! docker rm --force "$smoke_container" >/dev/null; then
+              echo "Failed to remove smoke container $smoke_container" >&2
+              status=1
+            fi
+            exit "$status"
           }
           trap cleanup EXIT
           docker start "$smoke_container" >/dev/null
@@ -395,17 +404,23 @@ jobs:
           set -euo pipefail
           sysroot="$RUNNER_TEMP/rari-arm64-sysroot"
           apt_dir="$RUNNER_TEMP/rari-arm64-apt"
-          smoke_container="$(docker create --platform linux/arm64 node:24-trixie-slim)"
+          arm64_sysroot_container_name="rari-arm64-sysroot-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}-${{ matrix.arch }}"
+          arm64_sysroot_container="$(docker create --name "$arm64_sysroot_container_name" --platform linux/arm64 node:24-trixie-slim)"
           cleanup() {
-            if [[ -n "$smoke_container" ]]; then
-              docker rm "$smoke_container" >/dev/null 2>&1 || true
+            local status=$?
+            if [[ -n "$arm64_sysroot_container" ]]; then
+              if ! docker rm "$arm64_sysroot_container" >/dev/null; then
+                echo "Failed to remove ARM64 sysroot container $arm64_sysroot_container" >&2
+                status=1
+              fi
             fi
+            exit "$status"
           }
           trap cleanup EXIT
           mkdir -p "$sysroot" "$apt_dir/lists/partial" "$apt_dir/archives/partial"
-          docker export "$smoke_container" | tar -xf - -C "$sysroot"
-          docker rm "$smoke_container" >/dev/null
-          smoke_container=''
+          docker export "$arm64_sysroot_container" | tar -xf - -C "$sysroot"
+          docker rm "$arm64_sysroot_container" >/dev/null
+          arm64_sysroot_container=''
 
           # Download the ARM64 build and runtime dependency closure into the job sysroot.
           sed "s|/usr/share/keyrings/|$sysroot/usr/share/keyrings/|g" \

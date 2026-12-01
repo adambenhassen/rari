@@ -206,7 +206,14 @@ test('cross-compiles ARM64 on rari and serializes it after x64', () => {
   )
 
   const arm64Sysroot = stepBlock('build-arm64', 'Prepare ARM64 sysroot')
-  assert.match(arm64Sysroot, /docker create --platform linux\/arm64 node:24-trixie-slim/)
+  assert.match(
+    arm64Sysroot,
+    /arm64_sysroot_container_name="rari-arm64-sysroot-\$\{GITHUB_RUN_ID\}-\$\{GITHUB_RUN_ATTEMPT\}-\$\{GITHUB_JOB\}-\$\{\{ matrix\.arch \}\}"/,
+  )
+  assert.match(
+    arm64Sysroot,
+    /docker create --name "\$arm64_sysroot_container_name" --platform linux\/arm64 node:24-trixie-slim/,
+  )
   assert.match(arm64Sysroot, /APT::Architecture=arm64/)
   assert.match(arm64Sysroot, /Dir::State::status=\$sysroot\/var\/lib\/dpkg\/status/)
   assert.match(
