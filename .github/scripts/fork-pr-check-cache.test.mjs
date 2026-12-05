@@ -57,7 +57,7 @@ test('Cargo release cache is saved before release artifacts are cleaned', () => 
   )
   const rustTestIndex = workflow.indexOf('      - name: Test Rust\n')
   const cleanupIndex = workflow.indexOf(
-    '      - name: Free build space before installing Playwright\n',
+    '      - name: Free build space before browser tests\n',
   )
 
   assert.ok(
