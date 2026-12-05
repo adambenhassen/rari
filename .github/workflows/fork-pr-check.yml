@@ -16,7 +16,7 @@ jobs:
     name: rari checks
     runs-on: [rari, mem-8g]
     container:
-      image: registry.tailaa4918.ts.net/ci-runners/ci-browser@sha256:8d35d6e16dd56dc8939bdc5308bf892b72e8fcbc4686a756233c9f816628751d
+      image: registry.tailaa4918.ts.net/ci-runners/ci-browser@sha256:de017e6b2f1cf43df08424f39f8a0699c641866b551044af0e9c9eabf7a088c8
     defaults:
       run:
         shell: bash
