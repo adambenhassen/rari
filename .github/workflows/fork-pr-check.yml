@@ -17,6 +17,9 @@ jobs:
     runs-on: [rari, mem-8g]
     container:
       image: registry.tailaa4918.ts.net/ci-runners/ci-browser@sha256:8d35d6e16dd56dc8939bdc5308bf892b72e8fcbc4686a756233c9f816628751d
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 90
     permissions:
       contents: read

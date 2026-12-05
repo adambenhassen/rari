@@ -43,6 +43,10 @@ test('uses the pinned ci-browser image without runtime package or browser instal
   assert.doesNotMatch(workflow, /archive\.ubuntu\.com|security\.ubuntu\.com|playwright\.dev/)
 })
 
+test('uses Bash for run commands inside the container', () => {
+  assert.match(workflow, /^    defaults:\n      run:\n        shell: bash$/m)
+})
+
 test('jemalloc E2E server build runs with one Cargo job', () => {
   const buildStep = workflow.match(
     /      - name: Build jemalloc E2E server\n([\s\S]*?)(?=      - name:|\s*$)/,
