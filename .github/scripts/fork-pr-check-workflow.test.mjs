@@ -34,26 +34,17 @@ test('installs JavaScript dependencies before the YAML-backed memory guard', () 
   assert.ok(installPosition < memoryTestPosition, 'Memory tier checks need the YAML package')
 })
 
-test('uses hash-addressed APT indexes with retries before package installation', () => {
-  const aptConfigStep = workflow.match(
-    /      - name: Configure APT index fetches\n([\s\S]*?)(?=      - name:|$)/,
+test('uses the pinned ci-browser image without runtime package or browser installation', () => {
+  assert.match(
+    workflow,
+    /container:\n      image: registry\.tailaa4918\.ts\.net\/ci-runners\/ci-browser@sha256:de017e6b2f1cf43df08424f39f8a0699c641866b551044af0e9c9eabf7a088c8/,
   )
-  assert.ok(aptConfigStep, 'Missing APT index configuration step')
-  assert.match(aptConfigStep[1], /Acquire::By-Hash "force";/)
-  assert.match(aptConfigStep[1], /Acquire::Retries "3";/)
+  assert.doesNotMatch(workflow, /apt-get|playwright install/)
+  assert.doesNotMatch(workflow, /archive\.ubuntu\.com|security\.ubuntu\.com|playwright\.dev/)
+})
 
-  const aptConfigPosition = workflow.indexOf(aptConfigStep[0])
-  const aptUpdatePosition = workflow.indexOf('sudo apt-get update')
-  const playwrightInstallPosition = workflow.indexOf(
-    'pnpm exec playwright install chromium --with-deps',
-  )
-  assert.ok(aptUpdatePosition !== -1, 'Missing APT update')
-  assert.ok(playwrightInstallPosition !== -1, 'Missing Playwright dependency installation')
-  assert.ok(aptConfigPosition < aptUpdatePosition, 'APT configuration must precede apt-get update')
-  assert.ok(
-    aptConfigPosition < playwrightInstallPosition,
-    'APT configuration must precede Playwright dependencies',
-  )
+test('uses Bash for run commands inside the container', () => {
+  assert.match(workflow, /^    defaults:\n      run:\n        shell: bash$/m)
 })
 
 test('jemalloc E2E server build runs with one Cargo job', () => {
