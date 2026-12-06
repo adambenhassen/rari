@@ -1151,34 +1151,20 @@ mod tests {
         };
         registry.lock().register(0, parent_runtime.v8_isolate().thread_safe_handle());
 
-        let deadline = super::Instant::now() + Duration::from_secs(2);
-        let parent_handles = registry.lock().request_shutdown(deadline);
-        assert_eq!(registry.lock().admission_deadline, Some(deadline));
-        for handle in parent_handles {
-            let _ = handle.terminate_execution();
-        }
-
-        let waiter_registry = Arc::clone(&registry);
-        let (wait_started_sender, wait_started_receiver) = mpsc::channel();
-        let waiter = thread::spawn(move || {
-            let mut wait_started_sender = Some(wait_started_sender);
-            wait_for_profiles_until_with(&waiter_registry, deadline, || {
-                if let Some(sender) = wait_started_sender.take() {
-                    sender.send(()).expect("notify that final wait started");
-                }
-            })
-        });
-        wait_started_receiver
-            .recv_timeout(Duration::from_secs(1))
-            .expect("profile wait should start while the parent profile is still active");
-
         let nested_registry = Arc::clone(&registry);
+        let (nested_runtime_ready_sender, nested_runtime_ready_receiver) = mpsc::channel();
+        let (register_during_wait_sender, register_during_wait_receiver) = mpsc::channel();
         let (nested_registered_sender, nested_registered_receiver) = mpsc::channel();
         let nested_worker = thread::spawn(move || {
             let mut nested_runtime = {
                 let _init_guard = lock_v8_runtime_init();
                 JsRuntime::new(RuntimeOptions::default())
             };
+            nested_runtime_ready_sender.send(()).expect("notify that the nested runtime is ready");
+            register_during_wait_receiver
+                .recv()
+                .expect("wait until the final profile wait has started");
+
             let late_termination = nested_registry
                 .lock()
                 .register(1, nested_runtime.v8_isolate().thread_safe_handle());
@@ -1196,8 +1182,36 @@ mod tests {
             nested_registry.lock().remove(1);
             script_was_interrupted
         });
+        nested_runtime_ready_receiver
+            .recv()
+            .expect("nested runtime should be ready before shutdown starts");
+
+        let hang_guard = Duration::from_secs(30);
+        let deadline = super::Instant::now() + hang_guard;
+        let parent_handles = registry.lock().request_shutdown(deadline);
+        assert_eq!(registry.lock().admission_deadline, Some(deadline));
+        for handle in parent_handles {
+            let _ = handle.terminate_execution();
+        }
+
+        let waiter_registry = Arc::clone(&registry);
+        let (wait_started_sender, wait_started_receiver) = mpsc::channel();
+        let waiter = thread::spawn(move || {
+            let mut wait_started_sender = Some(wait_started_sender);
+            wait_for_profiles_until_with(&waiter_registry, deadline, || {
+                if let Some(sender) = wait_started_sender.take() {
+                    sender.send(()).expect("notify that final wait started");
+                }
+            })
+        });
+        wait_started_receiver
+            .recv_timeout(hang_guard)
+            .expect("profile wait should start while the parent profile is still active");
+        register_during_wait_sender
+            .send(())
+            .expect("allow the nested worker to register during the final wait");
         let late_registration_interrupted = nested_registered_receiver
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(hang_guard)
             .expect("late nested worker should register during the final wait");
 
         registry.lock().remove(0);
