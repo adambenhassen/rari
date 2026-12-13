@@ -33,26 +33,35 @@ check-prerequisites:
 build: bundle-react-esm build-snapshot build-rust build-node
 
 # Generate V8 startup snapshot (required before building rari)
-# Rebuilds when snapshot is missing, empty, or stale (older than Cargo.toml or extension sources)
+# Rebuilds when snapshot is missing, empty, incomplete, or stale (older than Cargo.toml or extension sources)
 build-snapshot:
     #!/usr/bin/env bash
+    set -eu
     SNAPSHOT="crates/rari/snapshots/RARI_SNAPSHOT.bin"
+    WORKER_SNAPSHOT="crates/rari/snapshots/RARI_WORKER_SNAPSHOT.bin"
+    COMPLETE_MARKER="crates/rari/snapshots/.generation-complete"
     NEEDS_REBUILD=false
-    if [ ! -s "$SNAPSHOT" ]; then
+    if [ ! -s "$SNAPSHOT" ] || [ ! -s "$WORKER_SNAPSHOT" ] || [ ! -f "$COMPLETE_MARKER" ]; then
         NEEDS_REBUILD=true
     else
-        STALE_SOURCES=$(find Cargo.toml crates/rari/Cargo.toml crates/rari/src/runtime/ext tools/snapshot/src -newer "$SNAPSHOT" \( -name "*.toml" -o -name "*.js" -o -name "*.ts" -o -name "*.rs" \) 2>/dev/null | head -1)
-        if [ -n "$STALE_SOURCES" ]; then
+        # A failed scan proves nothing about freshness, so it forces a rebuild.
+        if ! STALE_SOURCES=$(find Cargo.toml Cargo.lock crates/rari/Cargo.toml crates/rari/src/runtime/ext tools/snapshot/Cargo.toml tools/snapshot/src \( -newer "$SNAPSHOT" -o -newer "$WORKER_SNAPSHOT" \) \( -name "*.toml" -o -name "Cargo.lock" -o -name "*.js" -o -name "*.ts" -o -name "*.rs" \)) || [ -n "$STALE_SOURCES" ]; then
             NEEDS_REBUILD=true
         fi
     fi
     if [ "$NEEDS_REBUILD" = true ]; then
         echo "Generating V8 snapshot..."
         mkdir -p crates/rari/snapshots
-        touch "$SNAPSHOT"
+        # Invalidate the marker before any output is touched or overwritten. An interrupted run must not
+        # leave touched binaries and placeholder residuals that a later run would accept as up to date.
+        rm -f "$COMPLETE_MARKER"
+        touch "$SNAPSHOT" "$WORKER_SNAPSHOT"
         echo 'pub static RESIDUAL_LAZY_ESM_SOURCES: &[(&str, &str)] = &[];' > crates/rari/snapshots/residual_lazy_sources.rs
         echo 'pub static RESIDUAL_LAZY_JS_SOURCES: &[(&str, &str)] = &[];' >> crates/rari/snapshots/residual_lazy_sources.rs
+        echo 'pub static WORKER_RESIDUAL_LAZY_ESM_SOURCES: &[(&str, &str)] = &[];' > crates/rari/snapshots/worker_residual_lazy_sources.rs
+        echo 'pub static WORKER_RESIDUAL_LAZY_JS_SOURCES: &[(&str, &str)] = &[];' >> crates/rari/snapshots/worker_residual_lazy_sources.rs
         cargo run --manifest-path tools/snapshot/Cargo.toml -- crates/rari/snapshots
+        touch "$COMPLETE_MARKER"
     else
         echo "V8 snapshot is up to date."
     fi
@@ -318,9 +327,12 @@ ci-create-snapshot-placeholder:
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p crates/rari/snapshots
-    touch crates/rari/snapshots/RARI_SNAPSHOT.bin
+    rm -f crates/rari/snapshots/.generation-complete
+    touch crates/rari/snapshots/RARI_SNAPSHOT.bin crates/rari/snapshots/RARI_WORKER_SNAPSHOT.bin
     echo 'pub static RESIDUAL_LAZY_ESM_SOURCES: &[(&str, &str)] = &[];' > crates/rari/snapshots/residual_lazy_sources.rs
     echo 'pub static RESIDUAL_LAZY_JS_SOURCES: &[(&str, &str)] = &[];' >> crates/rari/snapshots/residual_lazy_sources.rs
+    echo 'pub static WORKER_RESIDUAL_LAZY_ESM_SOURCES: &[(&str, &str)] = &[];' > crates/rari/snapshots/worker_residual_lazy_sources.rs
+    echo 'pub static WORKER_RESIDUAL_LAZY_JS_SOURCES: &[(&str, &str)] = &[];' >> crates/rari/snapshots/worker_residual_lazy_sources.rs
 
 # Generate V8 snapshot for the current host (OS/arch-specific; do not reuse across platforms)
 ci-generate-snapshot: ci-create-snapshot-placeholder

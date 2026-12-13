@@ -43,6 +43,11 @@ use crate::runtime::{
 
 type WorkerHostOptions = (Arc<CreateWebWorkerCb>, Option<Arc<FormatJsErrorFn>>);
 
+// Web workers restore from a worker startup snapshot, so extension transpilation and module
+// compilation happen at build time instead of while `V8_RUNTIME_INIT_LOCK` is held.
+static WORKER_SNAPSHOT: &[u8] = include_bytes!("../../../../snapshots/RARI_WORKER_SNAPSHOT.bin");
+include!("../../../../snapshots/worker_residual_lazy_sources.rs");
+
 fn format_js_error(error: &JsError) -> String {
     deno_format_js_error(error, None)
 }
@@ -340,7 +345,7 @@ fn create_web_worker_callback(options: WebWorkerCallbackOptions) -> Arc<CreateWe
                 disable_offscreen_canvas: false,
             },
             extensions: vec![],
-            startup_snapshot: None,
+            startup_snapshot: Some(WORKER_SNAPSHOT),
             unsafely_ignore_certificate_errors: options.unsafely_ignore_certificate_errors.clone(),
             seed: options.seed,
             create_web_worker_cb,
@@ -358,9 +363,11 @@ fn create_web_worker_callback(options: WebWorkerCallbackOptions) -> Arc<CreateWe
             enable_raw_imports: false,
             wait_for_debugger_on_start: args.wait_for_debugger_on_start,
             wait_for_page_wait_for_debugger: args.wait_for_page_wait_for_debugger,
-            residual_lazy_js_sources: &[],
-            residual_lazy_esm_sources: &[],
+            residual_lazy_js_sources: WORKER_RESIDUAL_LAZY_JS_SOURCES,
+            residual_lazy_esm_sources: WORKER_RESIDUAL_LAZY_ESM_SOURCES,
         };
+        #[cfg(test)]
+        assert!(options.startup_snapshot.is_some(), "worker bootstrap needs the snapshot");
         let _init_guard = lock_v8_runtime_init();
         #[cfg(test)]
         assert_v8_runtime_init_held_by_current_thread();

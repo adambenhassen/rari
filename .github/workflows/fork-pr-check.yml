@@ -69,6 +69,9 @@ jobs:
       - name: Test fork PR check Cargo cache
         run: node --test .github/scripts/fork-pr-check-cache.test.mjs
 
+      - name: Test snapshot recipe rebuild guard
+        run: node --test .github/scripts/build-snapshot-recipe.test.mjs
+
       - name: Install JavaScript dependencies
         run: pnpm install --frozen-lockfile
 
@@ -119,9 +122,11 @@ jobs:
       - name: Create snapshot placeholder
         run: |
           mkdir -p crates/rari/snapshots
-          touch crates/rari/snapshots/RARI_SNAPSHOT.bin
+          touch crates/rari/snapshots/RARI_SNAPSHOT.bin crates/rari/snapshots/RARI_WORKER_SNAPSHOT.bin
           echo 'pub static RESIDUAL_LAZY_ESM_SOURCES: &[(&str, &str)] = &[];' > crates/rari/snapshots/residual_lazy_sources.rs
           echo 'pub static RESIDUAL_LAZY_JS_SOURCES: &[(&str, &str)] = &[];' >> crates/rari/snapshots/residual_lazy_sources.rs
+          echo 'pub static WORKER_RESIDUAL_LAZY_ESM_SOURCES: &[(&str, &str)] = &[];' > crates/rari/snapshots/worker_residual_lazy_sources.rs
+          echo 'pub static WORKER_RESIDUAL_LAZY_JS_SOURCES: &[(&str, &str)] = &[];' >> crates/rari/snapshots/worker_residual_lazy_sources.rs
 
       - name: Build snapshot generator with release profile
         run: cargo build --release --manifest-path tools/snapshot/Cargo.toml

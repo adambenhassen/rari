@@ -14,5 +14,6 @@ playwright/.cache
 crates/rari/src/runtime/ext/rari/react/vendor
 crates/rari/snapshots/*.bin
 crates/rari/snapshots/*.rs
+crates/rari/snapshots/.generation-complete
 .env
 *.node

@@ -7944,6 +7944,7 @@ dependencies = [
  "deno_core",
  "deno_error",
  "deno_node",
+ "deno_runtime",
  "rari",
  "rustc-hash 2.1.3",
  "url",

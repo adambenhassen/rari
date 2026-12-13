@@ -160,8 +160,8 @@ fn get_streaming_ops() -> Vec<deno_core::OpDecl> {
 #[cfg(test)]
 mod tests {
     use std::{
-        env,
-        process::Command,
+        env, fs,
+        process::{self, Command},
         sync::{
             Arc, Barrier,
             atomic::{AtomicBool, Ordering},
@@ -176,9 +176,24 @@ mod tests {
     use super::{build_js_runtime, initialize_js_runtime};
     use crate::runtime::factory::executor::execute_as_script;
 
-    // Worker bootstrap runs without a startup snapshot and blocks the parent thread while it
-    // transpiles the extension sources, which exceeds the default script timeout in debug builds.
+    // Worker bootstrap restores the worker startup snapshot; this timeout leaves room for debug
+    // builds on loaded CI runners.
     const WORKER_BOOTSTRAP_TIMEOUT_MS: u64 = 120_000;
+
+    const MODULE_WORKER_TEST_SCRIPT: &str = r#"
+                import("node:worker_threads").then(({ Worker }) =>
+                    new Promise((resolve, reject) => {
+                        const worker = new Worker(new URL("__MODULE_WORKER_URL__"));
+                        let echoed;
+                        worker.once("message", (value) => {
+                            echoed = value;
+                        });
+                        worker.once("error", reject);
+                        worker.once("exit", (exitCode) => resolve({ echoed, exitCode }));
+                        worker.postMessage("module message");
+                    })
+                );
+            "#;
 
     #[tokio::test]
     #[expect(
@@ -264,6 +279,53 @@ mod tests {
             result,
             serde_json::json!({
                 "echoes": ["first message", "second message"],
+                "exitCode": 0,
+            })
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "Module worker startup and completion are the behavior under test"
+    )]
+    async fn module_worker_echoes_message_from_module_file() {
+        // An ES module entry (a `.mjs` file) rather than an eval'd script, so the worker loads its
+        // entry through the module loader.
+        let worker_dir = env::temp_dir().join(format!("rari-module-worker-{}", process::id()));
+        fs::create_dir_all(&worker_dir).expect("create module worker fixture directory");
+        let worker_path = worker_dir.join("echo.mjs");
+        fs::write(
+            &worker_path,
+            r#"import { parentPort } from "node:worker_threads";
+const echo = (value) => {
+    parentPort.postMessage(value);
+    parentPort.off("message", echo);
+};
+parentPort.on("message", echo);
+"#,
+        )
+        .expect("write module worker fixture");
+        let worker_url = format!("file://{}", worker_path.display());
+
+        let (mut runtime, module_loader) =
+            build_js_runtime(None).expect("build snapshot-backed JS runtime");
+        let script = MODULE_WORKER_TEST_SCRIPT.replace("__MODULE_WORKER_URL__", &worker_url);
+        let result = execute_as_script(
+            &mut runtime,
+            &module_loader,
+            "module_worker_test.js",
+            &script,
+            WORKER_BOOTSTRAP_TIMEOUT_MS,
+        )
+        .await;
+        fs::remove_dir_all(&worker_dir).expect("remove module worker fixture directory");
+        let result = result.expect("module worker should echo its message and exit naturally");
+
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "echoed": "module message",
                 "exitCode": 0,
             })
         );
