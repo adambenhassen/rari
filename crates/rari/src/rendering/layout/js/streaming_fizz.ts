@@ -68,11 +68,21 @@ declare function rariCreateHtmlBoundaryTracker(): {
     return `${rariScriptOpen(nonce)}if(!window['~rari'])window['~rari']={};window['~rari'].streaming={complete:true}</script>`
   }
 
-  function rariFormatFlightItem(
-    item: Readonly<{ type: 'line'; line: string } | { type: 'binary'; b64: string }>,
+  function rariFormatFlightLinePush(
+    item: Readonly<{ line: string; kind: 'row' | 'text' }>,
     nonce: string,
   ): string {
-    if (item.type === 'line') return rariFormatFlightScriptPush(`${item.line}\n`, nonce)
+    // A text row is pushed exactly as received: its bytes carry no line terminator.
+    return rariFormatFlightScriptPush(item.kind === 'text' ? item.line : `${item.line}\n`, nonce)
+  }
+
+  function rariFormatFlightItem(
+    item: Readonly<
+      { type: 'line'; line: string; kind: 'row' | 'text' } | { type: 'binary'; b64: string }
+    >,
+    nonce: string,
+  ): string {
+    if (item.type === 'line') return rariFormatFlightLinePush(item, nonce)
 
     return rariFormatFlightBinaryPush(item.b64, nonce)
   }
@@ -149,12 +159,12 @@ declare function rariCreateHtmlBoundaryTracker(): {
   }
 
   function rariFormatFlightScriptPush(payload: string | number, nonce = ''): string {
-    const escaped = JSON.stringify(payload).split('</').join('<\\/')
+    const escaped = JSON.stringify(payload).split('<').join('\\u003c')
     return `${rariScriptOpen(nonce)}(self.__rari_f=self.__rari_f||[]).push(${escaped})</script>`
   }
 
   function rariFormatFlightBinaryPush(b64: string, nonce = ''): string {
-    const payload = JSON.stringify([2, b64]).split('</').join('<\\/')
+    const payload = JSON.stringify([2, b64]).split('<').join('\\u003c')
     return `${rariScriptOpen(nonce)}(self.__rari_f=self.__rari_f||[]).push(${payload})</script>`
   }
 
@@ -167,10 +177,58 @@ declare function rariCreateHtmlBoundaryTracker(): {
   }
 
   function rariFlightBytesToB64(bytes: Uint8Array): string {
-    let b64 = ''
-    for (let i = 0; i < bytes.length; i++) b64 += String.fromCharCode(bytes[i])
+    const CHUNK = 0x8000
+    let binary = ''
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK))
+    }
 
-    return btoa(b64)
+    return btoa(binary)
+  }
+
+  // A length-prefixed row (`id:<tag><hex length>,`) is binary unless its tag is T, which is
+  // taken as text first. The tag is not matched against a list: an unknown binary tag must keep
+  // the binary copy, not be pushed as text and lost.
+  const RARI_FLIGHT_BINARY_ROW = /^[0-9a-f]+:[A-Za-z][0-9a-f]+,/
+  const RARI_FLIGHT_TEXT_ROW = /^([0-9a-f]+):T([0-9a-f]+),/
+  const RARI_FLIGHT_TEXT_ROW_PREFIX = /^[0-9a-f]*(?::(?:T[0-9a-f]*)?)?$/
+  const RARI_FLIGHT_HEADER_MAX = 64
+
+  interface RariFlightRow {
+    line: string
+    kind: 'row' | 'text'
+  }
+
+  // What the buffered bytes wait for before the row splitter runs again.
+  type RariRowWait = { kind: 'none' } | { kind: 'bytes'; length: number } | { kind: 'newline' }
+
+  type RariFlightHeader =
+    | { kind: 'text'; id: string; headerLength: number; length: number }
+    | { kind: 'wait' }
+    | { kind: 'incomplete' }
+    | { kind: 'line' }
+
+  function rariFlightHeaderAt(bytes: Uint8Array, pos: number, final: boolean): RariFlightHeader {
+    const end = Math.min(bytes.length, pos + RARI_FLIGHT_HEADER_MAX)
+    let head = ''
+    for (let i = pos; i < end; i++) head += String.fromCharCode(bytes[i])
+    const match = RARI_FLIGHT_TEXT_ROW.exec(head)
+    if (match)
+      return {
+        kind: 'text',
+        id: match[1],
+        headerLength: match[0].length,
+        length: Number.parseInt(match[2], 16),
+      }
+    const undecided =
+      end === bytes.length &&
+      head.length < RARI_FLIGHT_HEADER_MAX &&
+      RARI_FLIGHT_TEXT_ROW_PREFIX.test(head)
+    // A header that is still a prefix of a text row cannot be taken as a line: at the end of
+    // the stream it is an incomplete row, so the binary copy must be kept.
+    if (undecided) return { kind: final ? 'incomplete' : 'wait' }
+
+    return { kind: 'line' }
   }
 
   function rariFlightEmbedLooksText(lines: readonly string[]): boolean {
@@ -179,79 +237,287 @@ declare function rariCreateHtmlBoundaryTracker(): {
     return lines.some(line => /^[0-9a-f]+:/i.test(line.trim()))
   }
 
-  function rariEnsureFlightRow0(buffer: Map<number, string>) {
-    if (buffer.has(0)) return
-    let maxId = 0
-    for (const id of buffer.keys()) {
-      if (id !== Number.MAX_SAFE_INTEGER && id > maxId) maxId = id
+  // Rows in arrival order. `shift` moves a head index instead of reindexing the array, so a
+  // large batch of rows drains in linear time.
+  function rariCreateRowQueue() {
+    const rows: RariFlightRow[] = []
+    let head = 0
+
+    return {
+      get length() {
+        return rows.length - head
+      },
+      push(row: RariFlightRow) {
+        rows.push(row)
+      },
+      shift(): RariFlightRow | undefined {
+        if (head >= rows.length) return undefined
+        const row = rows[head]
+        head++
+        if (head === rows.length) {
+          rows.length = 0
+          head = 0
+        }
+        return row
+      },
     }
-    if (maxId > 0) buffer.set(0, `0:"$${maxId.toString(16)}"`)
+  }
+
+  // Min-heap of buffered stream ids. An id is removed lazily: an entry whose id has already
+  // drained is skipped by the caller's `has` check, so the lowest pending id costs O(log n).
+  function rariCreateMinIdHeap() {
+    const heap: number[] = []
+    const swap = (a: number, b: number) => {
+      const held = heap[a]
+      heap[a] = heap[b]
+      heap[b] = held
+    }
+    const siftUp = (start: number) => {
+      for (let i = start; i > 0 && heap[(i - 1) >> 1] > heap[i]; i = (i - 1) >> 1) {
+        swap(i, (i - 1) >> 1)
+      }
+    }
+    const siftDown = () => {
+      let i = 0
+      for (;;) {
+        const left = 2 * i + 1
+        const right = left + 1
+        let smallest = i
+        if (left < heap.length && heap[left] < heap[smallest]) smallest = left
+        if (right < heap.length && heap[right] < heap[smallest]) smallest = right
+        if (smallest === i) return
+        swap(i, smallest)
+        i = smallest
+      }
+    }
+    return {
+      push(id: number) {
+        heap.push(id)
+        siftUp(heap.length - 1)
+      },
+      lowest(has: (id: number) => boolean): number | undefined {
+        while (heap.length > 0 && !has(heap[0])) {
+          const last = heap.pop()!
+          if (heap.length > 0) {
+            heap[0] = last
+            siftDown()
+          }
+        }
+        return heap[0]
+      },
+    }
+  }
+
+  // The row 0 that a stream without one gets at its end: a root pointing at the highest id.
+  function rariRowZeroFallback(highestId: number) {
+    if (highestId <= 0) return null
+    const queue = rariCreateRowQueue()
+    queue.push({ line: `0:"$${highestId.toString(16)}"`, kind: 'row' })
+    return queue
+  }
+
+  // Bytes received but not yet taken as rows. Chunks are joined only when rows are taken, so a
+  // long row that arrives in small chunks is copied once, not per chunk. The byte count is kept
+  // by the same calls that change the chunks, so it always equals their sum.
+  function rariCreatePendingBytes() {
+    let chunks: Uint8Array[] = []
+    let length = 0
+
+    const take = (): Uint8Array => {
+      if (chunks.length === 1) return chunks[0]
+      const joined = new Uint8Array(length)
+      let offset = 0
+      for (const chunk of chunks) {
+        joined.set(chunk, offset)
+        offset += chunk.byteLength
+      }
+      chunks = length > 0 ? [joined] : []
+      return joined
+    }
+
+    return {
+      get length() {
+        return length
+      },
+      append(chunk: Uint8Array) {
+        if (chunk.byteLength === 0) return
+        chunks.push(chunk)
+        length += chunk.byteLength
+      },
+      take,
+      // Drops the first `count` bytes, which the caller has taken as rows.
+      discard(count: number) {
+        const rest = take().subarray(count)
+        chunks = rest.byteLength > 0 ? [rest] : []
+        length = rest.byteLength
+      },
+    }
   }
 
   function rariCreateLiveFlightSource() {
-    const buffer = new Map<number, string>()
+    // Rows are queued per id in arrival order: React reuses a stream's id for its R, T and C
+    // rows, and ID-less hints all parse to one id, so a single slot per id would drop rows.
+    const buffer = new Map<number, ReturnType<typeof rariCreateRowQueue>>()
+    const bufferedIds = rariCreateMinIdHeap()
+    // Rows whose id was already taken (a later row of a finished stream): pushed as they arrive.
+    const lateRows = rariCreateRowQueue()
     let nextExpectedId = 0
+    // Rows can drain past id 0 before the stream ends, so whether row 0 arrived is tracked here.
+    let sawRow0 = false
+    let highestRowId = 0
     let complete = false
     let binaryB64: string | null = null
     const waiters: Array<() => void> = []
-    let pendingText = ''
+    const pending = rariCreatePendingBytes()
+    // What the pending bytes wait for before they are read again. Set only by takeLine and
+    // takeTextRow, and reset only by drainBytes, so it always describes the pending bytes.
+    // A normal row waits for its newline; a text row waits for its declared length.
+    let wait: RariRowWait = { kind: 'none' }
     const rawChunks: Uint8Array[] = []
-    const textDecoder = new TextDecoder()
+    const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
+    // A text row is pushed as text only when it is valid UTF-8; otherwise the binary copy is kept.
+    const strictDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
     let totalBytes = 0
     let chunksConsumed = 0
+    let rowsInserted = 0
+    let sawBinaryRow = false
+    let invalidTextRow = false
+    // Why a text row was cut off at stream end, or null when none was.
+    let incompleteTextRow: string | null = null
 
     const notifyWaiters = () => {
-      const pending = waiters.splice(0)
-      for (const resolve of pending) resolve()
+      const pendingWaiters = waiters.splice(0)
+      for (const resolve of pendingWaiters) resolve()
     }
 
-    const insertRow = (line: string) => {
-      const id = rariParseFlightRowId(line)
-      buffer.set(id, line.trim())
+    const insertRow = (line: string, kind: 'row' | 'text') => {
+      const text = kind === 'text' ? line : line.trim()
+      const id = rariParseFlightRowId(text)
+      if (id === 0) sawRow0 = true
+      if (id !== Number.MAX_SAFE_INTEGER && id > highestRowId) highestRowId = id
+      const row: RariFlightRow = { line: text, kind }
+      if (id < nextExpectedId) {
+        lateRows.push(row)
+      } else {
+        let queue = buffer.get(id)
+        if (!queue) {
+          queue = rariCreateRowQueue()
+          buffer.set(id, queue)
+          bufferedIds.push(id)
+        }
+        queue.push(row)
+      }
+      rowsInserted++
       notifyWaiters()
     }
 
     const takeNextReady = () => {
-      if (buffer.has(nextExpectedId)) {
-        const line = buffer.get(nextExpectedId)!
-        buffer.delete(nextExpectedId)
-        nextExpectedId++
-        return { type: 'line' as const, line }
+      const late = lateRows.shift()
+      if (late) return { type: 'line' as const, line: late.line, kind: late.kind }
+      const queue = buffer.get(nextExpectedId)
+      if (queue) {
+        const row = queue.shift()!
+        // The id stays current while it still has queued rows.
+        if (queue.length === 0) {
+          buffer.delete(nextExpectedId)
+          nextExpectedId++
+        }
+        return { type: 'line' as const, line: row.line, kind: row.kind }
       }
       if (binaryB64 != null && complete && buffer.size === 0) {
         const b64 = binaryB64
         binaryB64 = null
         return { type: 'binary' as const, b64 }
       }
-      if (complete && buffer.size > 0) {
-        const ids = [...buffer.keys()].sort((a, b) => a - b)
-        nextExpectedId = ids[0]!
-        return takeNextReady()
+      // No row for the next id has arrived. Rows that are already complete go out now, lowest id
+      // first; a later row for a skipped id is then pushed as a late row. Order within an id holds.
+      if (buffer.size > 0) {
+        const lowest = bufferedIds.lowest(id => buffer.has(id))
+        if (lowest !== undefined) {
+          nextExpectedId = lowest
+          return takeNextReady()
+        }
       }
 
       return null
     }
 
-    const flushPendingText = () => {
-      const tailLines = pendingText
-        .split('\n')
-        .map(line => line.trim())
-        .filter(Boolean)
-      pendingText = ''
-      if (tailLines.length > 0 && rariFlightEmbedLooksText(tailLines)) {
-        for (const line of tailLines) insertRow(line)
+    // Takes one normal row (up to its newline) and returns the position after it,
+    // or null when the newline has not arrived yet.
+    const takeLine = (bytes: Uint8Array, pos: number, final: boolean): number | null => {
+      const newline = bytes.indexOf(10, pos)
+      if (newline === -1 && !final) {
+        wait = { kind: 'newline' }
+        return null
+      }
+      const end = newline === -1 ? bytes.length : newline
+      const line = decoder.decode(bytes.subarray(pos, end))
+      if (RARI_FLIGHT_BINARY_ROW.test(line.trim())) sawBinaryRow = true
+      if (line.trim()) insertRow(line, 'row')
 
-        return
-      }
-      if (totalBytes > 0) {
-        const out = new Uint8Array(totalBytes)
-        let offset = 0
-        for (const chunk of rawChunks) {
-          out.set(chunk, offset)
-          offset += chunk.byteLength
+      return newline === -1 ? bytes.length : newline + 1
+    }
+
+    // Takes one text row by its byte length and returns the position after it,
+    // or null when the rest of the row has not arrived yet.
+    const takeTextRow = (
+      bytes: Uint8Array,
+      pos: number,
+      header: { id: string; headerLength: number; length: number },
+      final: boolean,
+    ): number | null => {
+      const total = header.headerLength + header.length
+      if (pos + total > bytes.length) {
+        if (final) {
+          const received = bytes.length - pos - header.headerLength
+          incompleteTextRow = `Flight text row ${header.id} cut off at stream end: declared ${header.length} bytes, received ${received} bytes`
+        } else {
+          wait = { kind: 'bytes', length: total }
         }
-        binaryB64 = rariFlightBytesToB64(out)
+        return null
       }
+      const rowBytes = bytes.subarray(pos, pos + total)
+      let text: string
+      try {
+        text = strictDecoder.decode(rowBytes)
+      } catch {
+        // Invalid UTF-8 cannot be pushed as text without changing bytes, so the binary copy is kept.
+        invalidTextRow = true
+        console.warn(
+          `[rari] Flight text row ${header.id} is not valid UTF-8; keeping the binary payload copy`,
+        )
+        text = decoder.decode(rowBytes)
+      }
+      insertRow(text, 'text')
+
+      return pos + total
+    }
+
+    const takeRow = (bytes: Uint8Array, pos: number, final: boolean): number | null => {
+      const header = rariFlightHeaderAt(bytes, pos, final)
+      if (header.kind === 'wait') return null
+      if (header.kind === 'incomplete') {
+        incompleteTextRow = 'Flight text row header cut off at stream end'
+        return null
+      }
+      if (header.kind === 'text') return takeTextRow(bytes, pos, header, final)
+
+      return takeLine(bytes, pos, final)
+    }
+
+    // Splits the byte stream into rows. A text row (`id:T<hex length>,`) is taken
+    // by its byte length, so its newlines, whitespace and multibyte characters
+    // survive intact. Other rows are split at newlines, as before.
+    const drainBytes = (final: boolean) => {
+      const bytes = pending.take()
+      wait = { kind: 'none' }
+      let pos = 0
+      while (pos < bytes.length) {
+        const next = takeRow(bytes, pos, final)
+        if (next === null) break
+        pos = next
+      }
+      pending.discard(pos)
     }
 
     return {
@@ -259,22 +525,50 @@ declare function rariCreateHtmlBoundaryTracker(): {
         chunksConsumed++
         rawChunks.push(value)
         totalBytes += value.byteLength
-        pendingText += textDecoder.decode(value, { stream: true })
-        let newline = pendingText.indexOf('\n')
-        while (newline !== -1) {
-          const line = pendingText.slice(0, newline)
-          pendingText = pendingText.slice(newline + 1)
-          if (line.trim()) insertRow(line)
-          newline = pendingText.indexOf('\n')
-        }
+        pending.append(value)
+        if (wait.kind === 'bytes' && pending.length < wait.length) return
+        if (wait.kind === 'newline' && !value.includes(10)) return
+        drainBytes(false)
       },
 
       markStreamEnd() {
         if (complete) return
-        pendingText += textDecoder.decode()
-        flushPendingText()
+        const tailLines = decoder
+          .decode(pending.take())
+          .split('\n')
+          .map(line => line.trim())
+          .filter(Boolean)
+        const tailLooksText = tailLines.length === 0 || rariFlightEmbedLooksText(tailLines)
+        if (tailLooksText) drainBytes(true)
+        const tailIsText = tailLooksText && incompleteTextRow == null
+        if (incompleteTextRow != null) {
+          console.warn(`[rari] ${incompleteTextRow}; keeping the binary payload copy`)
+        } else if (!tailIsText && rowsInserted > 0 && !sawBinaryRow) {
+          // A text page whose tail is not Flight keeps the binary copy, so its payload is embedded twice.
+          console.warn(
+            '[rari] Flight stream has text rows but a tail that is not Flight text; keeping the binary payload copy',
+          )
+        }
+        // Text-only streams need no binary copy: a page carries its payload once.
+        const textOnly = tailIsText && rowsInserted > 0 && !sawBinaryRow
+        const needsBinary = invalidTextRow || !textOnly
+        if (needsBinary && totalBytes > 0) {
+          const out = new Uint8Array(totalBytes)
+          let offset = 0
+          for (const chunk of rawChunks) {
+            out.set(chunk, offset)
+            offset += chunk.byteLength
+          }
+          binaryB64 = rariFlightBytesToB64(out)
+        }
         // Only synthesize row 0 if it was never received/pumped.
-        if (nextExpectedId === 0) rariEnsureFlightRow0(buffer)
+        if (!sawRow0 && !buffer.has(0)) {
+          const rowZero = rariRowZeroFallback(highestRowId)
+          if (rowZero) {
+            buffer.set(0, rowZero)
+            bufferedIds.push(0)
+          }
+        }
         complete = true
         rariStreamLog(
           'liveFlight.end',
@@ -880,7 +1174,7 @@ declare function rariCreateHtmlBoundaryTracker(): {
     for (;;) {
       const item = await liveFlight.drainNext()
       if (!item) break
-      if (item.type === 'line') scripts += rariFormatFlightScriptPush(`${item.line}\n`, nonce)
+      if (item.type === 'line') scripts += rariFormatFlightLinePush(item, nonce)
       else scripts += rariFormatFlightBinaryPush(item.b64, nonce)
     }
 

@@ -1,6 +1,9 @@
 use std::{io::Result, mem};
 
-use async_compression::tokio::write::{BrotliEncoder, GzipEncoder, ZstdEncoder};
+use async_compression::{
+    Level,
+    tokio::write::{BrotliEncoder, GzipEncoder, ZstdEncoder},
+};
 use bytes::Bytes;
 use futures::stream::{self, Stream, StreamExt};
 use tokio::io::AsyncWriteExt;
@@ -39,10 +42,43 @@ impl CompressionEncoding {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CompressionProfile {
+    PerRequest,
+    Precompressed,
+}
+
+const PER_REQUEST_BROTLI_QUALITY: i32 = 4;
+const PER_REQUEST_GZIP_LEVEL: i32 = 5;
+
+impl CompressionProfile {
+    fn brotli_level(self) -> Level {
+        match self {
+            Self::PerRequest => Level::Precise(PER_REQUEST_BROTLI_QUALITY),
+            Self::Precompressed => Level::Best,
+        }
+    }
+
+    fn gzip_level(self) -> Level {
+        match self {
+            Self::PerRequest => Level::Precise(PER_REQUEST_GZIP_LEVEL),
+            Self::Precompressed => Level::Default,
+        }
+    }
+
+    fn zstd_level(self) -> Level {
+        match self {
+            Self::PerRequest | Self::Precompressed => Level::Default,
+        }
+    }
+}
+
 #[expect(clippy::too_many_lines)]
 pub fn compress_stream<S>(
     input: S,
     encoding: CompressionEncoding,
+    profile: CompressionProfile,
 ) -> impl Stream<Item = Result<Bytes>>
 where
     S: Stream<Item = Result<Bytes>> + Send + 'static,
@@ -51,7 +87,7 @@ where
         CompressionEncoding::Zstd => {
             let pinned_input = Box::pin(input);
             stream::unfold(
-                (pinned_input, Some(ZstdCompressor::new()), false),
+                (pinned_input, Some(ZstdCompressor::new(profile.zstd_level())), false),
                 |(mut input, mut compressor, finished)| async move {
                     if finished {
                         return None;
@@ -92,7 +128,7 @@ where
         CompressionEncoding::Brotli => {
             let pinned_input = Box::pin(input);
             stream::unfold(
-                (pinned_input, Some(BrotliCompressor::new()), false),
+                (pinned_input, Some(BrotliCompressor::new(profile.brotli_level())), false),
                 |(mut input, mut compressor, finished)| async move {
                     if finished {
                         return None;
@@ -133,7 +169,7 @@ where
         CompressionEncoding::Gzip => {
             let pinned_input = Box::pin(input);
             stream::unfold(
-                (pinned_input, Some(GzipCompressor::new()), false),
+                (pinned_input, Some(GzipCompressor::new(profile.gzip_level())), false),
                 |(mut input, mut compressor, finished)| async move {
                     if finished {
                         return None;
@@ -180,8 +216,8 @@ struct ZstdCompressor {
 }
 
 impl ZstdCompressor {
-    fn new() -> Self {
-        Self { encoder: ZstdEncoder::new(Vec::new()) }
+    fn new(level: Level) -> Self {
+        Self { encoder: ZstdEncoder::with_quality(Vec::new(), level) }
     }
 
     async fn compress_and_flush(&mut self, data: &[u8]) -> Result<Bytes> {
@@ -206,8 +242,8 @@ struct BrotliCompressor {
 }
 
 impl BrotliCompressor {
-    fn new() -> Self {
-        Self { encoder: BrotliEncoder::new(Vec::new()) }
+    fn new(level: Level) -> Self {
+        Self { encoder: BrotliEncoder::with_quality(Vec::new(), level) }
     }
 
     async fn compress_and_flush(&mut self, data: &[u8]) -> Result<Bytes> {
@@ -232,8 +268,8 @@ struct GzipCompressor {
 }
 
 impl GzipCompressor {
-    fn new() -> Self {
-        Self { encoder: GzipEncoder::new(Vec::new()) }
+    fn new(level: Level) -> Self {
+        Self { encoder: GzipEncoder::with_quality(Vec::new(), level) }
     }
 
     async fn compress_and_flush(&mut self, data: &[u8]) -> Result<Bytes> {
@@ -256,16 +292,26 @@ impl GzipCompressor {
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
+    use std::{
+        fmt::Write,
+        time::{Duration, Instant},
+    };
+
     use futures::stream;
 
     use super::*;
+    use crate::server::compression::{compress_body, compress_for_response_cache};
 
     #[tokio::test]
     async fn test_gzip_compression() {
         let data = vec![Ok(Bytes::from("Hello ")), Ok(Bytes::from("World")), Ok(Bytes::from("!"))];
 
         let input_stream = stream::iter(data);
-        let mut compressed_stream = compress_stream(input_stream, CompressionEncoding::Gzip);
+        let mut compressed_stream = compress_stream(
+            input_stream,
+            CompressionEncoding::Gzip,
+            CompressionProfile::PerRequest,
+        );
 
         let mut chunks = Vec::new();
         while let Some(chunk) = compressed_stream.next().await {
@@ -281,7 +327,11 @@ mod tests {
         let data = vec![Ok(Bytes::from("Hello ")), Ok(Bytes::from("World"))];
 
         let input_stream = stream::iter(data);
-        let mut compressed_stream = compress_stream(input_stream, CompressionEncoding::Brotli);
+        let mut compressed_stream = compress_stream(
+            input_stream,
+            CompressionEncoding::Brotli,
+            CompressionProfile::PerRequest,
+        );
 
         let mut chunks = Vec::new();
         while let Some(chunk) = compressed_stream.next().await {
@@ -296,7 +346,11 @@ mod tests {
         let data = vec![Ok(Bytes::from("Hello ")), Ok(Bytes::from("World")), Ok(Bytes::from("!"))];
 
         let input_stream = stream::iter(data);
-        let mut compressed_stream = compress_stream(input_stream, CompressionEncoding::Zstd);
+        let mut compressed_stream = compress_stream(
+            input_stream,
+            CompressionEncoding::Zstd,
+            CompressionProfile::PerRequest,
+        );
 
         let mut chunks = Vec::new();
         while let Some(chunk) = compressed_stream.next().await {
@@ -310,7 +364,11 @@ mod tests {
     #[tokio::test]
     async fn test_identity_passthrough() {
         let input_stream = stream::iter(vec![Ok(Bytes::from("Hello ")), Ok(Bytes::from("World"))]);
-        let mut compressed_stream = compress_stream(input_stream, CompressionEncoding::Identity);
+        let mut compressed_stream = compress_stream(
+            input_stream,
+            CompressionEncoding::Identity,
+            CompressionProfile::PerRequest,
+        );
 
         let mut chunks = Vec::new();
         while let Some(chunk) = compressed_stream.next().await {
@@ -320,6 +378,105 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0], Bytes::from("Hello "));
         assert_eq!(chunks[1], Bytes::from("World"));
+    }
+
+    fn large_html_page() -> Bytes {
+        let mut html = String::from("<!DOCTYPE html><html><body><table>");
+        let mut i: u64 = 0;
+        while html.len() < 400 * 1024 {
+            i += 1;
+            let _ = write!(
+                html,
+                "<tr class=\"odd:bg-white even:bg-gray-50\"><td class=\"px-4 py-2 font-mono\">{i}</td>\
+                 <td class=\"px-4 py-2\">Customer {}</td><td>user{}@example.com</td>\
+                 <td class=\"text-right tabular-nums\">${}.{:02}</td></tr>",
+                (i * 7919) % 100_003,
+                (i * 104_729) % 1_000_003,
+                (i * 2_654_435_761) % 10_000,
+                i % 100,
+            );
+        }
+        html.push_str("</table></body></html>");
+        Bytes::from(html)
+    }
+
+    async fn decompress(encoding: CompressionEncoding, data: &[u8]) -> Vec<u8> {
+        use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZstdDecoder};
+        use tokio::io::AsyncReadExt;
+
+        let mut out = Vec::new();
+        match encoding {
+            CompressionEncoding::Brotli => BrotliDecoder::new(data).read_to_end(&mut out).await,
+            CompressionEncoding::Gzip => GzipDecoder::new(data).read_to_end(&mut out).await,
+            CompressionEncoding::Zstd => ZstdDecoder::new(data).read_to_end(&mut out).await,
+            CompressionEncoding::Identity => return data.to_vec(),
+        }
+        .unwrap();
+        out
+    }
+
+    const LARGE_PAGE_ENCODINGS: [CompressionEncoding; 3] =
+        [CompressionEncoding::Brotli, CompressionEncoding::Gzip, CompressionEncoding::Zstd];
+
+    #[tokio::test]
+    async fn per_request_compression_round_trips_a_large_page() {
+        let page = large_html_page();
+
+        for encoding in LARGE_PAGE_ENCODINGS {
+            let (compressed, used) =
+                compress_body(page.clone(), encoding, CompressionProfile::PerRequest).await;
+
+            assert_eq!(used, encoding);
+            assert!(compressed.len() < page.len() / 4, "{encoding:?} barely compressed");
+            assert_eq!(decompress(encoding, &compressed).await, page);
+        }
+    }
+
+    #[test]
+    fn per_request_profile_uses_the_fast_levels() {
+        assert!(matches!(CompressionProfile::PerRequest.brotli_level(), Level::Precise(4)));
+        assert!(matches!(CompressionProfile::PerRequest.gzip_level(), Level::Precise(5)));
+        assert!(matches!(CompressionProfile::Precompressed.brotli_level(), Level::Best));
+        assert!(matches!(CompressionProfile::Precompressed.gzip_level(), Level::Default));
+    }
+
+    #[tokio::test]
+    async fn response_cache_fill_matches_the_per_request_output_for_every_encoding() {
+        // Deterministic guard on the per-request levels the CPU claim depends on: a fill at
+        // precompressed levels (Brotli 11) produces different bytes for a large page.
+        let page = large_html_page();
+
+        let (gzip, zstd, brotli) = compress_for_response_cache(page.clone()).await;
+        for (filled, encoding) in [
+            (gzip, CompressionEncoding::Gzip),
+            (zstd, CompressionEncoding::Zstd),
+            (brotli, CompressionEncoding::Brotli),
+        ] {
+            let (per_request, used) =
+                compress_body(page.clone(), encoding, CompressionProfile::PerRequest).await;
+
+            assert_eq!(used, encoding);
+            assert_eq!(filled.as_ref(), Some(&per_request), "{encoding:?} cache fill differs");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "timing-sensitive; run on a quiet machine with --ignored"]
+    async fn per_request_compression_of_a_large_page_stays_fast() {
+        let budget = if cfg!(debug_assertions) {
+            Duration::from_millis(300)
+        } else {
+            Duration::from_millis(20)
+        };
+        let page = large_html_page();
+
+        for encoding in LARGE_PAGE_ENCODINGS {
+            let start = Instant::now();
+            let _ = compress_body(page.clone(), encoding, CompressionProfile::PerRequest).await;
+            let elapsed = start.elapsed();
+
+            assert!(elapsed < budget, "{encoding:?} took {elapsed:?} (budget {budget:?})");
+        }
     }
 
     #[test]

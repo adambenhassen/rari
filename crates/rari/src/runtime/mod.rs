@@ -332,12 +332,253 @@ impl JsExecutionRuntime {
 #[cfg(test)]
 #[expect(clippy::expect_used)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        future::pending,
+        io,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
 
     use rari_error::RariError;
-    use tokio::sync::mpsc;
+    use tokio::{sync::mpsc, time::Instant as TokioInstant};
+    use tracing::subscriber::set_global_default;
 
-    use super::JsExecutionRuntime;
+    use super::{JsExecutionRuntime, factory::utils::v8::run_event_loop_until_settled};
+
+    /// Runs settling calls on a busy event loop, checks each value, and returns the fastest call.
+    async fn fastest_settling_call() -> Duration {
+        const CALLS: u32 = 20;
+        let runtime = JsExecutionRuntime::with_pool_size(None, 1);
+        runtime
+            .execute_script(
+                "keep_event_loop_busy".into(),
+                "(async () => { globalThis.__busy = new MessageChannel(); \
+                 globalThis.__busy.port1.onmessage = () => {}; })()"
+                    .into(),
+            )
+            .await
+            .expect("setup script should run");
+
+        let mut fastest = Duration::MAX;
+        for i in 0..CALLS {
+            let call_start = Instant::now();
+            let value = runtime
+                .execute_script(
+                    format!("settles_fast_{i}"),
+                    format!("(async () => {{ await new Promise((r) => setTimeout(r, 0)); return {i}; }})()"),
+                )
+                .await
+                .expect("async script should run");
+            fastest = fastest.min(call_start.elapsed());
+            assert_eq!(value.as_u64(), Some(u64::from(i)));
+        }
+        fastest
+    }
+
+    #[tokio::test]
+    async fn async_scripts_return_their_values_as_they_settle() {
+        fastest_settling_call().await;
+    }
+
+    // The polling wait this replaces cost at least 10 ms on every call, so even the fastest
+    // call would exceed 8 ms. A stalled shared runner can push every call over that bound, so
+    // this wall-clock check runs only with --ignored.
+    #[tokio::test]
+    #[ignore = "timing-sensitive; run on a quiet machine with --ignored"]
+    async fn async_scripts_return_as_soon_as_they_settle() {
+        let fastest = fastest_settling_call().await;
+        assert!(fastest < Duration::from_millis(8), "fastest call took {fastest:?}");
+    }
+
+    // A broadened swallow match would leave this promise pending until the timeout, so the
+    // call must fail with the timer's error, not with a timeout.
+    #[tokio::test]
+    async fn error_thrown_from_a_timer_fails_the_settling_promise() {
+        let runtime = JsExecutionRuntime::with_pool_size(None, 1);
+        let error = runtime
+            .execute_script(
+                "throws_from_timer".into(),
+                "(async () => { await new Promise((resolve) => { \
+                 setTimeout(() => { throw new Error('boom'); }, 0); \
+                 }); return 'unreachable'; })()"
+                    .into(),
+            )
+            .await
+            .expect_err("an error thrown from a timer should fail the call");
+        let message = error.to_string();
+
+        assert!(
+            message.contains("Event loop error in promise resolution for 'throws_from_timer'")
+                && message.contains("boom"),
+            "error should name the thrown error: {message}"
+        );
+    }
+
+    #[deno_core::op2]
+    async fn op_hold_event_loop_open() {
+        pending::<()>().await;
+    }
+
+    deno_core::extension!(hold_event_loop_open, ops = [op_hold_event_loop_open]);
+
+    // A pending op keeps the event loop from going idle, which is when the old 10 ms poll
+    // window would have ended. Paused time makes that window visible as virtual time, so
+    // the check does not depend on the machine's speed.
+    #[tokio::test(start_paused = true)]
+    async fn settled_promise_is_not_delayed_by_a_busy_event_loop() {
+        let mut runtime = deno_core::JsRuntime::new(deno_core::RuntimeOptions {
+            extensions: vec![hold_event_loop_open::init()],
+            ..Default::default()
+        });
+        let settled = runtime
+            .execute_script(
+                "settles_while_loop_is_busy",
+                "Deno.core.ops.op_hold_event_loop_open(); \
+                 (async () => { await null; return 1; })()",
+            )
+            .expect("setup script should run");
+
+        let start = TokioInstant::now();
+        run_event_loop_until_settled(&mut runtime, "settles_while_loop_is_busy", settled, 1_000)
+            .await
+            .expect("a promise that settles should resolve");
+        let waited = start.elapsed();
+
+        assert!(waited < Duration::from_millis(10), "waited {waited:?} for a settled promise");
+    }
+
+    #[tokio::test]
+    async fn swallowed_event_loop_error_does_not_stop_a_settling_promise() {
+        let runtime = JsExecutionRuntime::with_pool_size(None, 1);
+        let value = runtime
+            .execute_script(
+                "swallowed_then_settles".into(),
+                "(async () => { let raised = 0; await new Promise((resolve) => { \
+                 const step = () => { \
+                 if (raised === 3) { resolve(); return; } \
+                 raised += 1; \
+                 setTimeout(step, 0); \
+                 throw new TypeError('Illegal invocation: dispatchEvent'); \
+                 }; \
+                 setTimeout(step, 0); \
+                 }); return 'settled'; })()"
+                    .into(),
+            )
+            .await
+            .expect("a promise that settles after swallowed errors should resolve");
+
+        assert_eq!(value.as_str(), Some("settled"));
+    }
+
+    struct CapturedLog(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+    impl io::Write for CapturedLog {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Repeated swallowed errors stay out of the default log until the promise settles, when one
+    // warning reports how many there were. The script runs on a pool worker thread, so the
+    // subscriber is the process default, and the lines are matched by this test's script name.
+    // A bare JsRuntime has no timers, which is why this goes through the pool.
+    #[tokio::test]
+    async fn swallowed_event_loop_errors_are_logged_once_when_the_promise_settles() {
+        let output = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let writer_output = Arc::clone(&output);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || CapturedLog(Arc::clone(&writer_output)))
+            .finish();
+        set_global_default(subscriber).expect("no other test installs a global subscriber");
+
+        let runtime = JsExecutionRuntime::with_pool_size(None, 1);
+        let value = runtime
+            .execute_script(
+                "swallowed_logged_once".into(),
+                "(async () => { let raised = 0; await new Promise((resolve) => { \
+                 const step = () => { \
+                 if (raised === 3) { resolve(); return; } \
+                 raised += 1; \
+                 setTimeout(step, 0); \
+                 throw new TypeError('Illegal invocation: dispatchEvent'); \
+                 }; \
+                 setTimeout(step, 0); \
+                 }); return 'settled'; })()"
+                    .into(),
+            )
+            .await
+            .expect("a promise that settles after swallowed errors should resolve");
+        assert_eq!(value.as_str(), Some("settled"));
+
+        let bytes = output.lock().clone();
+        let log = String::from_utf8_lossy(&bytes);
+        let warnings: Vec<&str> = log
+            .lines()
+            .filter(|line| {
+                line.contains("before it settled") && line.contains("swallowed_logged_once")
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1, "expected one settle warning, got: {log}");
+        assert!(warnings[0].contains("WARN"), "warning should be at warn: {}", warnings[0]);
+        assert!(
+            warnings[0].contains("event loop error(s)")
+                && warnings[0].contains("Illegal invocation"),
+            "warning should carry the count and the last error: {}",
+            warnings[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_names_the_last_swallowed_event_loop_error() {
+        let runtime = JsExecutionRuntime::with_pool_size(None, 1);
+        let error = runtime
+            .execute_script(
+                "swallowed_forever".into(),
+                "new Promise(() => { const step = () => { setTimeout(step, 0); \
+                 throw new TypeError('Illegal invocation: dispatchEvent'); }; \
+                 setTimeout(step, 0); })"
+                    .into(),
+            )
+            .await
+            .expect_err("a promise that never settles should time out");
+        let message = error.to_string();
+
+        assert!(message.contains("Promise resolution timeout"), "unexpected error: {message}");
+        assert!(
+            message.contains("last swallowed event loop error")
+                && message.contains("Illegal invocation: dispatchEvent"),
+            "timeout should name the swallowed error: {message}"
+        );
+        // The error repeats every interval, so the count must exceed one. A missing count parses
+        // to 0 and fails the assertion below.
+        let swallowed = message
+            .split("(swallowed ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|count| count.parse::<u64>().ok())
+            .unwrap_or(0);
+        assert!(swallowed > 1, "timeout should count every swallowed error: {message}");
+    }
+
+    #[tokio::test]
+    async fn never_settling_script_still_times_out() {
+        let runtime = JsExecutionRuntime::with_pool_size(None, 1);
+        let error = runtime
+            .execute_script("never_settles".into(), "new Promise(() => {})".into())
+            .await
+            .expect_err("a promise that never settles should time out");
+        assert!(
+            error.to_string().contains("Promise resolution timeout"),
+            "unexpected error: {error}"
+        );
+    }
 
     #[tokio::test]
     async fn mark_response_unavailable_is_rejected_outside_a_request() {

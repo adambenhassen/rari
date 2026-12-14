@@ -1,7 +1,10 @@
+import { randomUUID } from 'node:crypto'
 import { expect, test } from '@playwright/test'
 
 test('exposes allocator, cache, and per-route SSR metrics', async ({ request }) => {
-  await request.get('/external-package')
+  // A unique query makes this a cache miss. Another spec in the same server may already
+  // have filled the static fast cache for the bare path, and a fast-cache hit skips the SSR timer.
+  await request.get(`/external-package?metrics-probe=${randomUUID()}`)
   await request.get('/missing-metrics-route')
 
   const response = await request.get('/_rari/metrics')

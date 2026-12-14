@@ -204,8 +204,10 @@ jobs:
         run: >-
           pnpm exec playwright test
           test/e2e/externalized-package-exports.spec.ts
+          test/e2e/flight-text-row.spec.ts
           test/e2e/heap-profile.spec.ts
           test/e2e/metrics.spec.ts
+          test/e2e/response-encoding.spec.ts
           test/e2e/runtime-health.spec.ts
           test/e2e/server-response.spec.ts
           test/e2e/stale-render.spec.ts

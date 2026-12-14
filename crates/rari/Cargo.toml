@@ -178,5 +178,8 @@ windows-sys = { workspace = true, features = [
   "Win32_UI_Input_KeyboardAndMouse",
 ] }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true

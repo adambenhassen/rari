@@ -31,7 +31,7 @@ use crate::{
     },
     server::{
         ServerState,
-        compression::{CompressionEncoding, compress_stream},
+        compression::{CompressionEncoding, CompressionProfile, compress_stream},
         config::Config,
         document::{pretty_html::pretty_print_html, utils::inject_assets_into_html},
         error_response,
@@ -643,7 +643,7 @@ fn render_chunked_response(
         ChunkedContentType::Html => CompressionEncoding::Identity,
         ChunkedContentType::RscFlight => CompressionEncoding::from_accept_encoding(accept_encoding),
     };
-    let compressed_stream = compress_stream(byte_stream, encoding);
+    let compressed_stream = compress_stream(byte_stream, encoding, CompressionProfile::PerRequest);
     let cookie_header = layout_cookie_header(context);
     let vary = match content_type {
         ChunkedContentType::RscFlight => {
@@ -974,7 +974,7 @@ pub async fn render_streaming_with_layout(
             &request_context,
         )),
         RenderResult::Static(html) => {
-            use crate::server::compression::compress_body;
+            use crate::server::compression::{CompressionProfile, compress_body};
 
             let html_with_assets = match inject_assets_into_html(&html, &state.config).await {
                 Ok(html) => html,
@@ -999,7 +999,8 @@ pub async fn render_streaming_with_layout(
 
             let encoding = CompressionEncoding::from_accept_encoding(accept_encoding);
             let (body_bytes, actual_encoding) =
-                compress_body(Bytes::from(final_html), encoding).await;
+                compress_body(Bytes::from(final_html), encoding, CompressionProfile::PerRequest)
+                    .await;
 
             let mut response_builder = Response::builder()
                 .status(status_code)
