@@ -244,6 +244,24 @@ test.describe('Dynamic Routes', () => {
       expect(secondBody).toBe(firstBody)
     })
 
+    test('serves a cached response when rendering fails after getData props succeed', async ({
+      request,
+    }) => {
+      const cacheCase = `render-second-call-${Date.now()}-${Math.random()}`
+      const url = `/get-data-props/article?getDataFailure=render-second-call&case=${cacheCase}`
+      const firstResponse = await request.get(url)
+      const firstBody = await firstResponse.text()
+      const secondResponse = await request.get(url)
+      const secondBody = await secondResponse.text()
+
+      expect(firstResponse.status()).toBe(200)
+      expect(firstResponse.headers()['x-cache']).toBe('MISS')
+      expect(/data-testid="request-data-id">\d+</.test(firstBody)).toBe(true)
+      expect(secondResponse.status()).toBe(200)
+      expect(secondResponse.headers()['x-cache']).toBe('HIT')
+      expect(secondBody).toBe(firstBody)
+    })
+
     test('returns an uncached 404 when getData props remove a cached page', async ({ request }) => {
       const cacheCase = `removed-${Date.now()}-${Math.random()}`
       const url = `/get-data-props/article?getDataFailure=second-notfound&case=${cacheCase}`

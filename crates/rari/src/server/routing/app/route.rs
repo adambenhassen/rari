@@ -240,6 +240,129 @@ fn fast_cache_response(
     builder.body(Body::from(body)).expect("Valid fast-path response")
 }
 
+fn cached_metadata_matches_after_render_failure(
+    cached: &response::CacheMetadata,
+    context: &LayoutRenderContext,
+) -> bool {
+    match &cached.request_data_check {
+        response::RequestDataCheck::NotRequired => true,
+        response::RequestDataCheck::Validated(expected) => {
+            let Some(current) = context.metadata.as_ref() else {
+                return false;
+            };
+            serde_json::to_value(current).is_ok_and(|current| &current == expected)
+        }
+        response::RequestDataCheck::Unvalidated => false,
+    }
+}
+
+async fn cached_response_after_render_failure(
+    state: &ServerState,
+    cache_key: &str,
+    context: &LayoutRenderContext,
+    request_context: &Arc<RequestContext>,
+) -> Option<response::CachedResponse> {
+    if request_context.response_unavailable_after().is_some()
+        || !request_context.response_cache_reads_allowed()
+    {
+        return None;
+    }
+
+    let candidate = state.response_cache.candidate(cache_key).await?;
+    if !cached_metadata_matches_after_render_failure(&candidate.response.metadata, context) {
+        return None;
+    }
+
+    let cached = state.response_cache.validate_candidate(cache_key, candidate).await;
+    if cached.is_some() {
+        state.response_cache.record_lookup(true);
+    }
+    cached
+}
+
+async fn cached_html_response(
+    state: &ServerState,
+    cache_key: &str,
+    cached: response::CachedResponse,
+    accept_encoding: Option<&str>,
+    client_etag: Option<&str>,
+    request_context: &RequestContext,
+) -> Response {
+    if let (Some(cached_etag), Some(client_etag)) = (&cached.metadata.etag, client_etag)
+        && cached_etag == client_etag
+    {
+        let merged_vary = merge_vary_with_accept(cached.headers.get("vary"));
+
+        #[expect(
+            clippy::expect_used,
+            reason = "Response::builder() with valid components never fails"
+        )]
+        return apply_request_cache_policy(
+            Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header("etag", cached_etag)
+                .header("vary", merged_vary)
+                .body(Body::empty())
+                .expect("Valid 304 response"),
+            request_context,
+        );
+    }
+
+    let merged_vary = merge_vary_with_accept(cached.headers.get("vary"));
+    let encoding = CompressionEncoding::from_accept_encoding(accept_encoding);
+    let (body_bytes, actual_encoding) =
+        if let Some(pre_compressed) = cached.get_compressed(&encoding) {
+            (pre_compressed.clone(), encoding)
+        } else if matches!(encoding, CompressionEncoding::Identity) {
+            (cached.body.clone(), CompressionEncoding::Identity)
+        } else {
+            let (compressed, actual_encoding) =
+                compress_body(cached.body.clone(), encoding, CompressionProfile::PerRequest).await;
+            if !matches!(actual_encoding, CompressionEncoding::Identity) {
+                let mut updated = cached.clone();
+                match actual_encoding {
+                    CompressionEncoding::Zstd => updated.compressed_zstd = Some(compressed.clone()),
+                    CompressionEncoding::Brotli => updated.compressed_br = Some(compressed.clone()),
+                    CompressionEncoding::Gzip => updated.compressed_gzip = Some(compressed.clone()),
+                    CompressionEncoding::Identity => {}
+                }
+                state.response_cache.update_in_place(cache_key, updated).await;
+            }
+            (compressed, actual_encoding)
+        };
+
+    let mut response_builder = Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/html; charset=utf-8")
+        .header("vary", merged_vary)
+        .header("x-cache", "HIT");
+
+    if let Some(encoding_header) = actual_encoding.as_header_value() {
+        response_builder = response_builder.header("content-encoding", encoding_header);
+    }
+
+    if let Some(etag) = &cached.metadata.etag {
+        response_builder = response_builder.header("etag", etag);
+    }
+
+    for (key, value) in &cached.headers {
+        if key.as_str() != "vary"
+            && key.as_str() != "content-encoding"
+            && key.as_str() != "content-length"
+            && key.as_str() != "content-type"
+            && key.as_str() != "etag"
+        {
+            response_builder = response_builder.header(key, value);
+        }
+    }
+
+    #[expect(clippy::expect_used, reason = "Response::builder() with valid components never fails")]
+    apply_request_cache_policy(
+        response_builder.body(Body::from(body_bytes)).expect("Valid cached response"),
+        request_context,
+    )
+}
+
 fn empty_not_found_response(request_context: &RequestContext) -> Response {
     if let Some(retry_after) = request_context.response_unavailable_after() {
         response_unavailable(Body::empty(), "text/html; charset=utf-8", retry_after)
@@ -811,94 +934,15 @@ pub async fn handle_app_route(
                 None
             };
             if let Some(cached) = cached {
-                if let (Some(cached_etag), Some(client_etag)) = (&cached.metadata.etag, client_etag)
-                    && cached_etag == client_etag
-                {
-                    let merged_vary = merge_vary_with_accept(cached.headers.get("vary"));
-
-                    #[expect(
-                        clippy::expect_used,
-                        reason = "Response::builder() with valid components never fails"
-                    )]
-                    return Ok(apply_request_cache_policy(
-                        Response::builder()
-                            .status(StatusCode::NOT_MODIFIED)
-                            .header("etag", cached_etag)
-                            .header("vary", merged_vary)
-                            .body(Body::empty())
-                            .expect("Valid 304 response"),
-                        &request_context,
-                    ));
-                }
-
-                let merged_vary = merge_vary_with_accept(cached.headers.get("vary"));
-
-                let encoding = CompressionEncoding::from_accept_encoding(accept_encoding);
-
-                let (body_bytes, actual_encoding) =
-                    if let Some(pre_compressed) = cached.get_compressed(&encoding) {
-                        (pre_compressed.clone(), encoding)
-                    } else if matches!(encoding, CompressionEncoding::Identity) {
-                        (cached.body.clone(), CompressionEncoding::Identity)
-                    } else {
-                        let (compressed, actual_enc) = compress_body(
-                            cached.body.clone(),
-                            encoding,
-                            CompressionProfile::PerRequest,
-                        )
-                        .await;
-                        if !matches!(actual_enc, CompressionEncoding::Identity) {
-                            let mut updated = cached.clone();
-                            match actual_enc {
-                                CompressionEncoding::Zstd => {
-                                    updated.compressed_zstd = Some(compressed.clone());
-                                }
-                                CompressionEncoding::Brotli => {
-                                    updated.compressed_br = Some(compressed.clone());
-                                }
-                                CompressionEncoding::Gzip => {
-                                    updated.compressed_gzip = Some(compressed.clone());
-                                }
-                                CompressionEncoding::Identity => {}
-                            }
-                            state.response_cache.update_in_place(&cache_key, updated).await;
-                        }
-                        (compressed, actual_enc)
-                    };
-
-                let mut response_builder = Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", "text/html; charset=utf-8")
-                    .header("vary", merged_vary)
-                    .header("x-cache", "HIT");
-
-                if let Some(encoding_header) = actual_encoding.as_header_value() {
-                    response_builder = response_builder.header("content-encoding", encoding_header);
-                }
-
-                if let Some(etag) = &cached.metadata.etag {
-                    response_builder = response_builder.header("etag", etag);
-                }
-
-                for (key, value) in &cached.headers {
-                    if key.as_str() != "vary"
-                        && key.as_str() != "content-encoding"
-                        && key.as_str() != "content-length"
-                        && key.as_str() != "content-type"
-                        && key.as_str() != "etag"
-                    {
-                        response_builder = response_builder.header(key, value);
-                    }
-                }
-
-                #[expect(
-                    clippy::expect_used,
-                    reason = "Response::builder() with valid components never fails"
-                )]
-                return Ok(apply_request_cache_policy(
-                    response_builder.body(Body::from(body_bytes)).expect("Valid cached response"),
+                return Ok(cached_html_response(
+                    &state,
+                    &cache_key,
+                    cached,
+                    accept_encoding,
+                    client_etag,
                     &request_context,
-                ));
+                )
+                .await);
             }
 
             let use_streaming = should_use_streaming(&route_match, &state.config);
@@ -1157,6 +1201,27 @@ pub async fn handle_app_route(
                             "Direct HTML rendering failed: {}, falling back to shell",
                             e
                         );
+                        if !warmup_publication_in_progress
+                            && route_match.not_found.is_none()
+                            && !is_rari_page_not_found(&e)
+                            && let Some(cached) = cached_response_after_render_failure(
+                                &state,
+                                &cache_key,
+                                &context,
+                                &request_context,
+                            )
+                            .await
+                        {
+                            return Ok(cached_html_response(
+                                &state,
+                                &cache_key,
+                                cached,
+                                accept_encoding,
+                                client_etag,
+                                &request_context,
+                            )
+                            .await);
+                        }
                         return render_fallback_html(
                             &state,
                             route_match.not_found.is_some() || is_rari_page_not_found(&e),

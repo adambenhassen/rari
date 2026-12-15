@@ -17,6 +17,20 @@ export function generateStaticParams() {
 const callsByCase = new Map<string, number>()
 const callsBySlug = new Map<string, number>()
 
+function recordFailureCaseCall(failure: string, caseKey: string): number | undefined {
+  if (
+    failure !== 'second-call' &&
+    failure !== 'second-notfound' &&
+    failure !== 'render-second-call'
+  ) {
+    return undefined
+  }
+
+  const callCount = callsByCase.get(caseKey) ?? 0
+  callsByCase.set(caseKey, callCount + 1)
+  return callCount
+}
+
 export function getData({ params, searchParams }: Readonly<PageProps>) {
   const slug = String(params.slug)
   if (slug === 'warmup-failure') throw new Error('getData failed during warmup')
@@ -31,20 +45,18 @@ export function getData({ params, searchParams }: Readonly<PageProps>) {
   if (failure === 'throw') throw new Error('getData failed')
   if (failure === 'array') return { props: ['invalid'] }
   if (failure === 'notfound-array') return { notFound: true, props: ['invalid'] }
-  if (failure === 'second-call' || failure === 'second-notfound') {
-    const caseKey = String(searchParams.case)
-    const callCount = callsByCase.get(caseKey) ?? 0
-    callsByCase.set(caseKey, callCount + 1)
-    if (failure === 'second-call' && callCount === 1) {
-      throw new Error('getData failed on second call')
-    }
-    if (failure === 'second-notfound' && callCount >= 1) return { notFound: true }
+  const callCount = recordFailureCaseCall(failure, String(searchParams.case))
+  if (failure === 'second-call' && callCount === 1) throw new Error('getData failed on second call')
+  if (failure === 'second-notfound' && callCount != null && callCount >= 1) {
+    return { notFound: true }
   }
+  const renderFailure = failure === 'render-second-call' && callCount != null && callCount >= 1
 
-  const props: { n: number; getDataCallCount?: number } = {
+  const props: { n: number; getDataCallCount?: number; renderFailure?: boolean } = {
     n: slug === 'metadata-cache' ? 42 : Math.floor(Math.random() * Number.MAX_SAFE_INTEGER),
   }
   if (getDataCallCount != null) props.getDataCallCount = getDataCallCount
+  if (renderFailure) props.renderFailure = true
 
   return { props }
 }
@@ -52,14 +64,17 @@ export function getData({ params, searchParams }: Readonly<PageProps>) {
 export async function generateMetadata({
   n,
   params,
+  renderFailure,
 }: Readonly<{
   n: number
   params: Readonly<{ slug: string }>
+  renderFailure?: boolean
 }>): Promise<Metadata> {
   await new Promise<void>(resolve => {
     setTimeout(resolve, 25)
   })
   if (params.slug === 'unavailable') responseAvailability.markResponseUnavailable()
+  if (renderFailure) throw new Error('metadata render failed')
   if (params.slug === 'metadata-cache') {
     const version = Math.floor(Math.random() * Number.MAX_SAFE_INTEGER)
     return { title: `Request data ${n} version ${version}` }
@@ -70,7 +85,10 @@ export async function generateMetadata({
 export default function GetDataPropsPage({
   n,
   getDataCallCount,
-}: Readonly<{ n: number; getDataCallCount?: number }>) {
+  renderFailure,
+}: Readonly<{ n: number; getDataCallCount?: number; renderFailure?: boolean }>) {
+  if (renderFailure) throw new Error('page render failed')
+
   return (
     <>
       <p data-testid="request-data-id">{n}</p>
