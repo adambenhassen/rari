@@ -807,7 +807,6 @@ pub async fn render_synchronous(
                     && let Some(cached) = super::route::cached_response_after_render_failure(
                         &state,
                         cache_key,
-                        &context,
                         &request_context,
                     )
                     .await
