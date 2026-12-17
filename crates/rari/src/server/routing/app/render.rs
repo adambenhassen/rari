@@ -262,6 +262,7 @@ fn layout_cookie_header(context: &LayoutRenderContext) -> Option<&str> {
     context.headers.get("cookie").map(String::as_str).filter(|value| !value.is_empty())
 }
 
+#[non_exhaustive]
 #[derive(Clone)]
 pub struct RenderOptions<'a> {
     pub accept_encoding: Option<&'a str>,
