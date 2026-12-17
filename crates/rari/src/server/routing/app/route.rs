@@ -241,6 +241,7 @@ fn fast_cache_response(
 }
 
 fn cached_metadata_matches_after_render_failure(
+    cache_key: &str,
     cached: &response::CacheMetadata,
     context: &LayoutRenderContext,
 ) -> bool {
@@ -250,13 +251,23 @@ fn cached_metadata_matches_after_render_failure(
             let Some(current) = context.metadata.as_ref() else {
                 return false;
             };
-            serde_json::to_value(current).is_ok_and(|current| &current == expected)
+            match serde_json::to_value(current) {
+                Ok(current) => &current == expected,
+                Err(error) => {
+                    tracing::warn!(
+                        cache_key = %cache_key,
+                        %error,
+                        "Failed to serialize request-specific metadata after render failure"
+                    );
+                    false
+                }
+            }
         }
         response::RequestDataCheck::Unvalidated => false,
     }
 }
 
-async fn cached_response_after_render_failure(
+pub(super) async fn cached_response_after_render_failure(
     state: &ServerState,
     cache_key: &str,
     context: &LayoutRenderContext,
@@ -269,7 +280,11 @@ async fn cached_response_after_render_failure(
     }
 
     let candidate = state.response_cache.candidate(cache_key).await?;
-    if !cached_metadata_matches_after_render_failure(&candidate.response.metadata, context) {
+    if !cached_metadata_matches_after_render_failure(
+        cache_key,
+        &candidate.response.metadata,
+        context,
+    ) {
         return None;
     }
 
@@ -280,7 +295,7 @@ async fn cached_response_after_render_failure(
     cached
 }
 
-async fn cached_html_response(
+pub(super) async fn cached_html_response(
     state: &ServerState,
     cache_key: &str,
     cached: response::CachedResponse,
@@ -969,12 +984,16 @@ pub async fn handle_app_route(
                     metadata
                 });
 
+                let fallback_cache_key =
+                    (!warmup_publication_in_progress).then(|| cache_key.clone());
                 let response_result = Box::pin(render_with_fallback(
                     Arc::new(state.clone()),
                     route_match.clone(),
                     context.clone(),
                     accept_encoding,
                     Arc::clone(&request_context),
+                    fallback_cache_key,
+                    client_etag.map(str::to_string),
                     Some(metadata_rx),
                 ))
                 .await;
@@ -1448,15 +1467,107 @@ mod tests {
     use std::{
         env,
         sync::atomic::{AtomicUsize, Ordering},
+        time::Instant,
     };
 
     use rustc_hash::FxHashMap;
 
     use super::{
         CachedMetadataState, CurrentMetadata, MetadataCacheHitDecision, MetadataCacheHitInput,
-        can_skip_metadata_validation, metadata_cache_hit_decision, response_cache_key,
+        cached_metadata_matches_after_render_failure, can_skip_metadata_validation,
+        metadata_cache_hit_decision, response_cache_key,
     };
-    use crate::server::cache::response::{self, RequestDataCheck};
+    use crate::{
+        rendering::layout::{LayoutRenderContext, PageMetadata},
+        server::cache::response::{self, RequestDataCheck},
+    };
+
+    fn cached_metadata(request_data_check: RequestDataCheck) -> response::CacheMetadata {
+        response::CacheMetadata {
+            cached_at: Instant::now(),
+            ttl: 60,
+            etag: None,
+            tags: Vec::new(),
+            has_page_data: true,
+            has_dynamic_metadata: true,
+            request_data_check,
+        }
+    }
+
+    fn metadata_context(metadata: Option<PageMetadata>) -> LayoutRenderContext {
+        LayoutRenderContext {
+            params: FxHashMap::default(),
+            search_params: FxHashMap::default(),
+            headers: FxHashMap::default(),
+            pathname: "/article".to_string(),
+            page_data_props: None,
+            template_navigation_id: None,
+            metadata,
+            reuse_layout_paths: Vec::new(),
+        }
+    }
+
+    fn page_metadata(title: &str) -> PageMetadata {
+        PageMetadata {
+            title: Some(title.to_string()),
+            description: None,
+            keywords: None,
+            open_graph: None,
+            twitter: None,
+            robots: None,
+            icons: None,
+            manifest: None,
+            theme_color: None,
+            apple_web_app: None,
+            viewport: None,
+            canonical: None,
+            alternates: None,
+        }
+    }
+
+    #[test]
+    fn cached_metadata_after_render_failure_allows_request_independent_metadata() {
+        let cached = cached_metadata(RequestDataCheck::NotRequired);
+
+        assert!(cached_metadata_matches_after_render_failure(
+            "/article?case=alice",
+            &cached,
+            &metadata_context(None),
+        ));
+    }
+
+    #[test]
+    fn cached_metadata_after_render_failure_requires_matching_validated_metadata() {
+        let expected = serde_json::json!({"title": "Alice"});
+        let cached = cached_metadata(RequestDataCheck::Validated(expected));
+
+        assert!(cached_metadata_matches_after_render_failure(
+            "/article?case=alice",
+            &cached,
+            &metadata_context(Some(page_metadata("Alice"))),
+        ));
+        assert!(!cached_metadata_matches_after_render_failure(
+            "/article?case=alice",
+            &cached,
+            &metadata_context(Some(page_metadata("Bob"))),
+        ));
+        assert!(!cached_metadata_matches_after_render_failure(
+            "/article?case=alice",
+            &cached,
+            &metadata_context(None),
+        ));
+    }
+
+    #[test]
+    fn cached_metadata_after_render_failure_rejects_unvalidated_metadata() {
+        let cached = cached_metadata(RequestDataCheck::Unvalidated);
+
+        assert!(!cached_metadata_matches_after_render_failure(
+            "/article?case=alice",
+            &cached,
+            &metadata_context(Some(page_metadata("Alice"))),
+        ));
+    }
 
     #[test]
     fn metadata_cache_gate_checks_outage_and_request_data_states() {

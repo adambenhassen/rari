@@ -268,6 +268,8 @@ pub async fn render_with_fallback(
     context: LayoutRenderContext,
     accept_encoding: Option<&str>,
     request_context: Arc<RequestContext>,
+    cache_key: Option<String>,
+    client_etag: Option<String>,
     metadata_rx: Option<oneshot::Receiver<Option<PageMetadata>>>,
 ) -> Result<Response, StatusCode> {
     let layout_renderer = LayoutRenderer::with_shared_cache(
@@ -282,6 +284,8 @@ pub async fn render_with_fallback(
         &layout_renderer,
         accept_encoding,
         Arc::clone(&request_context),
+        cache_key.clone(),
+        client_etag.clone(),
         metadata_rx,
     )
     .await
@@ -299,7 +303,16 @@ pub async fn render_with_fallback(
                 )
                 .await;
             }
-            render_synchronous(state, route_match, context, accept_encoding, request_context).await
+            render_synchronous(
+                state,
+                route_match,
+                context,
+                accept_encoding,
+                request_context,
+                cache_key,
+                client_etag,
+            )
+            .await
         }
     }
 }
@@ -741,6 +754,8 @@ pub async fn render_synchronous(
     mut context: LayoutRenderContext,
     accept_encoding: Option<&str>,
     request_context: Arc<RequestContext>,
+    cache_key: Option<String>,
+    client_etag: Option<String>,
 ) -> Result<Response, StatusCode> {
     let layout_renderer = LayoutRenderer::with_shared_cache(
         Arc::clone(&state.renderer),
@@ -794,6 +809,27 @@ pub async fn render_synchronous(
                 }
             } else {
                 tracing::error!("Failed to render route '{}': {}", route_match.route.path, e);
+                if route_match.not_found.is_none()
+                    && !is_rari_page_not_found(&e)
+                    && let Some(cache_key) = cache_key.as_deref()
+                    && let Some(cached) = super::route::cached_response_after_render_failure(
+                        &state,
+                        cache_key,
+                        &context,
+                        &request_context,
+                    )
+                    .await
+                {
+                    return Ok(super::route::cached_html_response(
+                        &state,
+                        cache_key,
+                        cached,
+                        accept_encoding,
+                        client_etag.as_deref(),
+                        &request_context,
+                    )
+                    .await);
+                }
                 return render_fallback_html(
                     &state,
                     route_match.not_found.is_some() || is_rari_page_not_found(&e),
@@ -896,6 +932,8 @@ pub async fn render_streaming_with_layout(
     layout_renderer: &LayoutRenderer,
     accept_encoding: Option<&str>,
     request_context: Arc<RequestContext>,
+    cache_key: Option<String>,
+    client_etag: Option<String>,
     metadata_rx: Option<oneshot::Receiver<Option<PageMetadata>>>,
 ) -> Result<Response, StatusCode> {
     let layout_count = route_match.layouts.len();
@@ -951,6 +989,8 @@ pub async fn render_streaming_with_layout(
                 context,
                 accept_encoding,
                 request_context,
+                cache_key,
+                client_etag,
             )
             .await;
         }

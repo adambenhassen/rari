@@ -21,7 +21,8 @@ function recordFailureCaseCall(failure: string, caseKey: string): number | undef
   if (
     failure !== 'second-call' &&
     failure !== 'second-notfound' &&
-    failure !== 'render-second-call'
+    failure !== 'render-second-call' &&
+    failure !== 'unavailable-render-second-call'
   ) {
     return undefined
   }
@@ -29,6 +30,17 @@ function recordFailureCaseCall(failure: string, caseKey: string): number | undef
   const callCount = callsByCase.get(caseKey) ?? 0
   callsByCase.set(caseKey, callCount + 1)
   return callCount
+}
+
+function renderFailureProps(failure: string, callCount: number | undefined) {
+  if (failure === 'render-second-call') {
+    return { renderFailure: callCount != null && callCount >= 1 }
+  }
+  if (failure === 'unavailable-render-second-call' && callCount != null && callCount >= 1) {
+    responseAvailability.markResponseUnavailable(17)
+    return { unavailableRenderFailure: true }
+  }
+  return {}
 }
 
 export function getData({ params, searchParams }: Readonly<PageProps>) {
@@ -45,18 +57,19 @@ export function getData({ params, searchParams }: Readonly<PageProps>) {
   if (failure === 'throw') throw new Error('getData failed')
   if (failure === 'array') return { props: ['invalid'] }
   if (failure === 'notfound-array') return { notFound: true, props: ['invalid'] }
+  if (failure === 'read-render-call-count') {
+    return { props: { n: callsByCase.get(String(searchParams.case)) ?? 0 } }
+  }
   const callCount = recordFailureCaseCall(failure, String(searchParams.case))
   if (failure === 'second-call' && callCount === 1) throw new Error('getData failed on second call')
   if (failure === 'second-notfound' && callCount != null && callCount >= 1) {
     return { notFound: true }
   }
-  const renderFailure = failure === 'render-second-call' && callCount != null && callCount >= 1
-
-  const props: { n: number; getDataCallCount?: number; renderFailure?: boolean } = {
+  const props = {
     n: slug === 'metadata-cache' ? 42 : Math.floor(Math.random() * Number.MAX_SAFE_INTEGER),
+    ...(getDataCallCount != null ? { getDataCallCount } : {}),
+    ...renderFailureProps(failure, callCount),
   }
-  if (getDataCallCount != null) props.getDataCallCount = getDataCallCount
-  if (renderFailure) props.renderFailure = true
 
   return { props }
 }
@@ -86,8 +99,17 @@ export default function GetDataPropsPage({
   n,
   getDataCallCount,
   renderFailure,
-}: Readonly<{ n: number; getDataCallCount?: number; renderFailure?: boolean }>) {
+  unavailableRenderFailure,
+}: Readonly<{
+  n: number
+  getDataCallCount?: number
+  renderFailure?: boolean
+  unavailableRenderFailure?: boolean
+}>) {
   if (renderFailure) throw new Error('page render failed')
+  if (unavailableRenderFailure) {
+    throw new Error('page render failed while response unavailable')
+  }
 
   return (
     <>

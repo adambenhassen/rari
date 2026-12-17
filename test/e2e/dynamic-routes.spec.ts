@@ -260,6 +260,45 @@ test.describe('Dynamic Routes', () => {
       expect(secondResponse.status()).toBe(200)
       expect(secondResponse.headers()['x-cache']).toBe('HIT')
       expect(secondBody).toBe(firstBody)
+
+      const callCountResponse = await request.get(
+        `/get-data-props/article?getDataFailure=read-render-call-count&case=${cacheCase}`,
+      )
+      expect(callCountResponse.status()).toBe(200)
+      expect(await callCountResponse.text()).toContain('data-testid="request-data-id">2</p>')
+    })
+
+    test('does not serve a cached response when the failed render marks it unavailable', async ({
+      request,
+    }) => {
+      const cacheCase = `unavailable-render-${Date.now()}-${Math.random()}`
+      const url = `/get-data-props/article?getDataFailure=unavailable-render-second-call&case=${cacheCase}`
+      const firstResponse = await request.get(url)
+      const firstBody = await firstResponse.text()
+      const secondResponse = await request.get(url)
+
+      expect(firstResponse.status()).toBe(200)
+      expect(firstResponse.headers()['x-cache']).toBe('MISS')
+      expect(firstBody).toContain('data-testid="request-data-id"')
+      expect(secondResponse.status()).toBe(503)
+      expect(secondResponse.headers()['cache-control']).toBe('no-store')
+      expect(secondResponse.headers()['x-cache']).not.toBe('HIT')
+    })
+
+    test('serves cached HTML after synchronous fallback for a loading route', async ({
+      request,
+    }) => {
+      const url = `/get-data-render-loading/article?case=loading-${Date.now()}-${Math.random()}`
+      const firstResponse = await request.get(url)
+      const firstBody = await firstResponse.text()
+      const secondResponse = await request.get(url)
+
+      expect(firstResponse.status()).toBe(200)
+      expect(firstResponse.headers()['x-render-mode']).toBe('static')
+      expect(firstResponse.headers()['x-cache']).toBe('MISS')
+      expect(secondResponse.status()).toBe(200)
+      expect(secondResponse.headers()['x-cache']).toBe('HIT')
+      expect(await secondResponse.text()).toBe(firstBody)
     })
 
     test('returns an uncached 404 when getData props remove a cached page', async ({ request }) => {
