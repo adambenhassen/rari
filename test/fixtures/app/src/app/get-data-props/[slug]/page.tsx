@@ -1,4 +1,5 @@
 import type { Metadata, PageProps } from 'rari'
+import { notFound } from 'rari'
 import { headers } from 'rari/headers'
 import RefreshGetDataButton from './RefreshGetDataButton'
 
@@ -23,6 +24,7 @@ function recordFailureCaseCall(failure: string, caseKey: string): number | undef
     failure !== 'second-call' &&
     failure !== 'second-notfound' &&
     failure !== 'render-second-call' &&
+    failure !== 'render-notfound-second-call' &&
     failure !== 'request-metadata-render-second-call' &&
     failure !== 'unavailable-render-second-call'
   ) {
@@ -37,6 +39,9 @@ function recordFailureCaseCall(failure: string, caseKey: string): number | undef
 function renderFailureProps(failure: string, callCount: number | undefined) {
   if (failure === 'render-second-call') {
     return { renderFailure: callCount != null && callCount >= 1 }
+  }
+  if (failure === 'render-notfound-second-call') {
+    return { renderNotFound: callCount != null && callCount >= 1 }
   }
   if (failure === 'request-metadata-render-second-call') {
     const renderFailure = callCount != null && callCount >= 1
@@ -108,14 +113,17 @@ export default function GetDataPropsPage({
   n,
   getDataCallCount,
   renderFailure,
+  renderNotFound: renderNotFoundOnPage,
   unavailableRenderFailure,
 }: Readonly<{
   n: number
   getDataCallCount?: number
   renderFailure?: boolean
+  renderNotFound?: boolean
   unavailableRenderFailure?: boolean
 }>) {
   if (renderFailure) throw new Error('page render failed')
+  if (renderNotFoundOnPage) notFound()
   if (unavailableRenderFailure) {
     throw new Error('page render failed while response unavailable')
   }

@@ -279,9 +279,6 @@ pub(super) async fn cached_response_after_render_failure(
     }
 
     let cached = state.response_cache.validate_candidate(cache_key, candidate).await;
-    if cached.is_some() {
-        state.response_cache.record_lookup(true);
-    }
     cached
 }
 
@@ -983,8 +980,8 @@ pub async fn handle_app_route(
                     RenderOptions {
                         accept_encoding,
                         request_context: Arc::clone(&request_context),
-                        cache_key: fallback_cache_key,
-                        client_etag: client_etag.map(str::to_string),
+                        fallback_cache_key,
+                        client_etag,
                     },
                     Some(metadata_rx),
                 ))
@@ -1208,10 +1205,6 @@ pub async fn handle_app_route(
                             }
                         }
                     } else {
-                        tracing::error!(
-                            "Direct HTML rendering failed: {}, falling back to shell",
-                            e
-                        );
                         if !warmup_publication_in_progress
                             && route_match.not_found.is_none()
                             && !is_rari_page_not_found(&e)
@@ -1222,6 +1215,11 @@ pub async fn handle_app_route(
                             )
                             .await
                         {
+                            tracing::warn!(
+                                cache_key = %cache_key,
+                                error = %e,
+                                "Direct HTML rendering failed; serving cached HTML"
+                            );
                             return Ok(cached_html_response(
                                 &state,
                                 &cache_key,
@@ -1232,6 +1230,10 @@ pub async fn handle_app_route(
                             )
                             .await);
                         }
+                        tracing::error!(
+                            "Direct HTML rendering failed: {}, falling back to shell",
+                            e
+                        );
                         return render_fallback_html(
                             &state,
                             route_match.not_found.is_some() || is_rari_page_not_found(&e),
