@@ -104,6 +104,7 @@ enum CurrentMetadata<'a> {
 struct MetadataCacheHitInput<'a> {
     cached_metadata: CachedMetadataState<'a>,
     current_metadata: CurrentMetadata<'a>,
+    metadata_uses_request_data: bool,
     unavailable: bool,
     page_data_props_present: bool,
 }
@@ -116,6 +117,12 @@ enum MetadataCacheHitDecision {
 }
 
 fn metadata_cache_hit_decision(input: MetadataCacheHitInput<'_>) -> MetadataCacheHitDecision {
+    if input.metadata_uses_request_data
+        && input.cached_metadata.request_data_check == &response::RequestDataCheck::NotRequired
+        && !(input.unavailable && input.page_data_props_present)
+    {
+        return MetadataCacheHitDecision::Miss;
+    }
     if can_skip_metadata_validation(
         input.cached_metadata.has_dynamic_metadata,
         input.cached_metadata.request_data_check,
@@ -189,6 +196,7 @@ async fn metadata_allows_cache_hit(
     match metadata_cache_hit_decision(MetadataCacheHitInput {
         cached_metadata,
         current_metadata,
+        metadata_uses_request_data: request_context.metadata_uses_request_data(),
         unavailable: request_context.response_unavailable_after().is_some(),
         page_data_props_present: context.page_data_props.is_some(),
     }) {
@@ -1599,12 +1607,30 @@ mod tests {
                 request_data_check: &not_required,
             },
             current_metadata: CurrentMetadata::Missing,
+            metadata_uses_request_data: false,
             unavailable: false,
             page_data_props_present: false,
         };
         assert_eq!(metadata_cache_hit_decision(metadata_missing), MetadataCacheHitDecision::Miss);
         assert_eq!(
             metadata_cache_hit_decision(MetadataCacheHitInput {
+                current_metadata: CurrentMetadata::Present,
+                metadata_uses_request_data: true,
+                ..metadata_missing
+            }),
+            MetadataCacheHitDecision::Miss
+        );
+        assert_eq!(
+            metadata_cache_hit_decision(MetadataCacheHitInput {
+                unavailable: true,
+                page_data_props_present: true,
+                ..metadata_missing
+            }),
+            MetadataCacheHitDecision::Allow
+        );
+        assert_eq!(
+            metadata_cache_hit_decision(MetadataCacheHitInput {
+                metadata_uses_request_data: true,
                 unavailable: true,
                 page_data_props_present: true,
                 ..metadata_missing
@@ -1625,6 +1651,7 @@ mod tests {
                     request_data_check: &RequestDataCheck::Validated(expected),
                 },
                 current_metadata: CurrentMetadata::Serialized(&current),
+                metadata_uses_request_data: false,
                 unavailable: false,
                 page_data_props_present: false,
             }),
@@ -1638,6 +1665,7 @@ mod tests {
                     request_data_check: &unvalidated,
                 },
                 current_metadata: CurrentMetadata::Missing,
+                metadata_uses_request_data: false,
                 unavailable: true,
                 page_data_props_present: true,
             }),
