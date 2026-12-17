@@ -55,10 +55,7 @@ pub(super) fn response_unavailable(
         .expect("Valid service unavailable response")
 }
 
-pub(crate) use render::{
-    RenderOptions, collect_page_metadata, render_streaming_with_layout, render_synchronous,
-    render_with_fallback, wrap_html_with_metadata,
-};
+pub(crate) use render::{collect_page_metadata, wrap_html_with_metadata};
 pub use render::{render_fallback_html, render_rsc_navigation_streaming};
 pub use route::handle_app_route;
 

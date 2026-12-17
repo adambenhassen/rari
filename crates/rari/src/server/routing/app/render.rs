@@ -263,7 +263,7 @@ fn layout_cookie_header(context: &LayoutRenderContext) -> Option<&str> {
 }
 
 #[derive(Clone)]
-pub(crate) struct RenderOptions<'a> {
+pub struct RenderOptions<'a> {
     pub(crate) accept_encoding: Option<&'a str>,
     pub(crate) request_context: Arc<RequestContext>,
     /// `None` disables stale-response fallback during cache warmup.
@@ -271,7 +271,7 @@ pub(crate) struct RenderOptions<'a> {
     pub(crate) client_etag: Option<&'a str>,
 }
 
-pub(crate) async fn render_with_fallback(
+pub async fn render_with_fallback(
     state: Arc<ServerState>,
     route_match: AppRouteMatch,
     context: LayoutRenderContext,
@@ -742,7 +742,7 @@ fn chunked_stream_error_chunk(message: &str) -> Bytes {
     ))
 }
 
-pub(crate) async fn render_synchronous(
+pub async fn render_synchronous(
     state: Arc<ServerState>,
     mut route_match: AppRouteMatch,
     mut context: LayoutRenderContext,
@@ -822,7 +822,7 @@ pub(crate) async fn render_synchronous(
                         cache_key,
                         cached,
                         accept_encoding,
-                        client_etag.as_deref(),
+                        client_etag,
                         &request_context,
                     )
                     .await);
@@ -927,7 +927,7 @@ pub(crate) async fn render_synchronous(
     }
 }
 
-pub(crate) async fn render_streaming_with_layout(
+pub async fn render_streaming_with_layout(
     state: Arc<ServerState>,
     route_match: AppRouteMatch,
     context: LayoutRenderContext,

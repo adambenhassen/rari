@@ -278,8 +278,7 @@ pub(super) async fn cached_response_after_render_failure(
         return None;
     }
 
-    let cached = state.response_cache.validate_candidate(cache_key, candidate).await;
-    cached
+    state.response_cache.validate_candidate(cache_key, candidate).await
 }
 
 pub(super) async fn cached_html_response(
