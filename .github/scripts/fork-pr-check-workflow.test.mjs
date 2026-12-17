@@ -34,10 +34,10 @@ test('installs JavaScript dependencies before the YAML-backed memory guard', () 
   assert.ok(installPosition < memoryTestPosition, 'Memory tier checks need the YAML package')
 })
 
-test('uses the pinned ci-browser image without runtime package or browser installation', () => {
+test('uses the current pinned ci-browser image without runtime package or browser installation', () => {
   assert.match(
     workflow,
-    /container:\n      image: registry\.tailaa4918\.ts\.net\/ci-runners\/ci-browser@sha256:de017e6b2f1cf43df08424f39f8a0699c641866b551044af0e9c9eabf7a088c8/,
+    /container:\n      image: registry\.tailaa4918\.ts\.net\/ci-runners\/ci-browser@sha256:c44db0745ef7e66922320b03015e8eaef826acf21cb5f7a5c3ca74ea66cec4e3/,
   )
   assert.doesNotMatch(workflow, /apt-get|playwright install/)
   assert.doesNotMatch(workflow, /archive\.ubuntu\.com|security\.ubuntu\.com|playwright\.dev/)
