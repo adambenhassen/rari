@@ -1,4 +1,5 @@
 import type { Metadata, PageProps } from 'rari'
+import { headers } from 'rari/headers'
 import RefreshGetDataButton from './RefreshGetDataButton'
 
 const responseAvailability = globalThis as typeof globalThis & {
@@ -22,6 +23,7 @@ function recordFailureCaseCall(failure: string, caseKey: string): number | undef
     failure !== 'second-call' &&
     failure !== 'second-notfound' &&
     failure !== 'render-second-call' &&
+    failure !== 'request-metadata-render-second-call' &&
     failure !== 'unavailable-render-second-call'
   ) {
     return undefined
@@ -35,6 +37,10 @@ function recordFailureCaseCall(failure: string, caseKey: string): number | undef
 function renderFailureProps(failure: string, callCount: number | undefined) {
   if (failure === 'render-second-call') {
     return { renderFailure: callCount != null && callCount >= 1 }
+  }
+  if (failure === 'request-metadata-render-second-call') {
+    const renderFailure = callCount != null && callCount >= 1
+    return { renderFailure, requestMetadataFailure: renderFailure }
   }
   if (failure === 'unavailable-render-second-call' && callCount != null && callCount >= 1) {
     responseAvailability.markResponseUnavailable(17)
@@ -78,15 +84,18 @@ export async function generateMetadata({
   n,
   params,
   renderFailure,
+  requestMetadataFailure,
 }: Readonly<{
   n: number
   params: Readonly<{ slug: string }>
   renderFailure?: boolean
+  requestMetadataFailure?: boolean
 }>): Promise<Metadata> {
   await new Promise<void>(resolve => {
     setTimeout(resolve, 25)
   })
   if (params.slug === 'unavailable') responseAvailability.markResponseUnavailable()
+  if (requestMetadataFailure) await headers()
   if (renderFailure) throw new Error('metadata render failed')
   if (params.slug === 'metadata-cache') {
     const version = Math.floor(Math.random() * Number.MAX_SAFE_INTEGER)

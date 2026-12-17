@@ -244,9 +244,10 @@ fn cached_metadata_matches_after_render_failure(
     cache_key: &str,
     cached: &response::CacheMetadata,
     context: &LayoutRenderContext,
+    metadata_uses_request_data: bool,
 ) -> bool {
     match &cached.request_data_check {
-        response::RequestDataCheck::NotRequired => true,
+        response::RequestDataCheck::NotRequired => !metadata_uses_request_data,
         response::RequestDataCheck::Validated(expected) => {
             let Some(current) = context.metadata.as_ref() else {
                 return false;
@@ -284,6 +285,7 @@ pub(super) async fn cached_response_after_render_failure(
         cache_key,
         &candidate.response.metadata,
         context,
+        request_context.metadata_uses_request_data(),
     ) {
         return None;
     }
@@ -1535,6 +1537,19 @@ mod tests {
             "/article?case=alice",
             &cached,
             &metadata_context(None),
+            false,
+        ));
+    }
+
+    #[test]
+    fn cached_metadata_after_render_failure_rejects_unvalidated_request_metadata() {
+        let cached = cached_metadata(RequestDataCheck::NotRequired);
+
+        assert!(!cached_metadata_matches_after_render_failure(
+            "/article?case=alice",
+            &cached,
+            &metadata_context(None),
+            true,
         ));
     }
 
@@ -1547,16 +1562,19 @@ mod tests {
             "/article?case=alice",
             &cached,
             &metadata_context(Some(page_metadata("Alice"))),
+            true,
         ));
         assert!(!cached_metadata_matches_after_render_failure(
             "/article?case=alice",
             &cached,
             &metadata_context(Some(page_metadata("Bob"))),
+            true,
         ));
         assert!(!cached_metadata_matches_after_render_failure(
             "/article?case=alice",
             &cached,
             &metadata_context(None),
+            true,
         ));
     }
 
@@ -1568,6 +1586,7 @@ mod tests {
             "/article?case=alice",
             &cached,
             &metadata_context(Some(page_metadata("Alice"))),
+            true,
         ));
     }
 

@@ -268,6 +268,23 @@ test.describe('Dynamic Routes', () => {
       expect(await callCountResponse.text()).toContain('data-testid="request-data-id">2</p>')
     })
 
+    test('does not serve a cached getData props response when failed metadata reads request data', async ({
+      request,
+    }) => {
+      const cacheCase = `request-metadata-render-${Date.now()}-${Math.random()}`
+      const url = `/get-data-props/article?getDataFailure=request-metadata-render-second-call&case=${cacheCase}`
+      const firstResponse = await request.get(url)
+      const firstBody = await firstResponse.text()
+      const secondResponse = await request.get(url)
+      const secondBody = await secondResponse.text()
+
+      expect(firstResponse.status()).toBe(200)
+      expect(firstResponse.headers()['x-cache']).toBe('MISS')
+      expect(secondResponse.status()).toBe(200)
+      expect(secondResponse.headers()['x-cache']).not.toBe('HIT')
+      expect(secondBody).not.toBe(firstBody)
+    })
+
     test('does not serve a cached response when the failed render marks it unavailable', async ({
       request,
     }) => {
