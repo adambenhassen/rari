@@ -262,14 +262,19 @@ fn layout_cookie_header(context: &LayoutRenderContext) -> Option<&str> {
     context.headers.get("cookie").map(String::as_str).filter(|value| !value.is_empty())
 }
 
+#[derive(Clone)]
+pub struct RenderOptions<'a> {
+    pub accept_encoding: Option<&'a str>,
+    pub request_context: Arc<RequestContext>,
+    pub cache_key: Option<String>,
+    pub client_etag: Option<String>,
+}
+
 pub async fn render_with_fallback(
     state: Arc<ServerState>,
     route_match: AppRouteMatch,
     context: LayoutRenderContext,
-    accept_encoding: Option<&str>,
-    request_context: Arc<RequestContext>,
-    cache_key: Option<String>,
-    client_etag: Option<String>,
+    options: RenderOptions<'_>,
     metadata_rx: Option<oneshot::Receiver<Option<PageMetadata>>>,
 ) -> Result<Response, StatusCode> {
     let layout_renderer = LayoutRenderer::with_shared_cache(
@@ -282,10 +287,7 @@ pub async fn render_with_fallback(
         route_match.clone(),
         context.clone(),
         &layout_renderer,
-        accept_encoding,
-        Arc::clone(&request_context),
-        cache_key.clone(),
-        client_etag.clone(),
+        options.clone(),
         metadata_rx,
     )
     .await
@@ -299,20 +301,11 @@ pub async fn render_with_fallback(
                     &state,
                     &route_match,
                     &context,
-                    Some(Arc::clone(&request_context)),
+                    Some(Arc::clone(&options.request_context)),
                 )
                 .await;
             }
-            render_synchronous(
-                state,
-                route_match,
-                context,
-                accept_encoding,
-                request_context,
-                cache_key,
-                client_etag,
-            )
-            .await
+            render_synchronous(state, route_match, context, options).await
         }
     }
 }
@@ -752,11 +745,9 @@ pub async fn render_synchronous(
     state: Arc<ServerState>,
     mut route_match: AppRouteMatch,
     mut context: LayoutRenderContext,
-    accept_encoding: Option<&str>,
-    request_context: Arc<RequestContext>,
-    cache_key: Option<String>,
-    client_etag: Option<String>,
+    options: RenderOptions<'_>,
 ) -> Result<Response, StatusCode> {
+    let RenderOptions { accept_encoding, request_context, cache_key, client_etag } = options;
     let layout_renderer = LayoutRenderer::with_shared_cache(
         Arc::clone(&state.renderer),
         Arc::clone(&state.layout_html_cache),
@@ -930,12 +921,10 @@ pub async fn render_streaming_with_layout(
     route_match: AppRouteMatch,
     context: LayoutRenderContext,
     layout_renderer: &LayoutRenderer,
-    accept_encoding: Option<&str>,
-    request_context: Arc<RequestContext>,
-    cache_key: Option<String>,
-    client_etag: Option<String>,
+    options: RenderOptions<'_>,
     metadata_rx: Option<oneshot::Receiver<Option<PageMetadata>>>,
 ) -> Result<Response, StatusCode> {
+    let RenderOptions { accept_encoding, request_context, cache_key, client_etag } = options;
     let layout_count = route_match.layouts.len();
     let is_not_found = route_match.not_found.is_some();
 
@@ -987,10 +976,7 @@ pub async fn render_streaming_with_layout(
                 state,
                 route_match,
                 context,
-                accept_encoding,
-                request_context,
-                cache_key,
-                client_etag,
+                RenderOptions { accept_encoding, request_context, cache_key, client_etag },
             )
             .await;
         }

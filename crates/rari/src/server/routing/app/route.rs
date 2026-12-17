@@ -22,9 +22,9 @@ use super::{
         should_store_response_cache, static_html_vary_header,
     },
     render::{
-        collect_page_metadata, mark_route_not_found_if_signaled, render_fallback_html,
-        render_rsc_navigation_streaming, render_with_fallback, resolve_not_found_entry,
-        should_use_streaming, wrap_html_with_metadata,
+        RenderOptions, collect_page_metadata, mark_route_not_found_if_signaled,
+        render_fallback_html, render_rsc_navigation_streaming, render_with_fallback,
+        resolve_not_found_entry, should_use_streaming, wrap_html_with_metadata,
     },
     response_unavailable,
 };
@@ -990,10 +990,12 @@ pub async fn handle_app_route(
                     Arc::new(state.clone()),
                     route_match.clone(),
                     context.clone(),
-                    accept_encoding,
-                    Arc::clone(&request_context),
-                    fallback_cache_key,
-                    client_etag.map(str::to_string),
+                    RenderOptions {
+                        accept_encoding,
+                        request_context: Arc::clone(&request_context),
+                        cache_key: fallback_cache_key,
+                        client_etag: client_etag.map(str::to_string),
+                    },
                     Some(metadata_rx),
                 ))
                 .await;
