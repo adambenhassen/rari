@@ -268,6 +268,28 @@ test.describe('Dynamic Routes', () => {
       expect(await callCountResponse.text()).toContain('data-testid="request-data-id">2</p>')
     })
 
+    test('does not serve a private cached response after rendering fails', async ({ request }) => {
+      const cacheCase = `private-render-second-call-${Date.now()}-${Math.random()}`
+      const url = `/get-data-props/private-fallback?getDataFailure=render-second-call&case=${cacheCase}`
+      const firstResponse = await request.get(url, { headers: { 'X-Session': 'alice' } })
+      const firstBody = await firstResponse.text()
+      const secondResponse = await request.get(url, { headers: { 'X-Session': 'bob' } })
+      const secondBody = await secondResponse.text()
+
+      expect(firstResponse.status()).toBe(200)
+      expect(firstResponse.headers()['x-cache']).toBe('MISS')
+      expect(firstResponse.headers()['cache-control']).toBe('private, max-age=3600')
+      expect(secondResponse.status()).toBe(200)
+      expect(secondResponse.headers()['x-cache']).not.toBe('HIT')
+      expect(secondBody).not.toBe(firstBody)
+
+      const callCountResponse = await request.get(
+        `/get-data-props/article?getDataFailure=read-render-call-count&case=${cacheCase}`,
+      )
+      expect(callCountResponse.status()).toBe(200)
+      expect(await callCountResponse.text()).toContain('data-testid="request-data-id">2</p>')
+    })
+
     test('returns an uncached 404 when rendering calls notFound after a cached response', async ({
       request,
     }) => {

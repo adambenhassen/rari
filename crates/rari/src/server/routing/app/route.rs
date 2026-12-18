@@ -259,6 +259,17 @@ fn cached_response_request_data_allows_fallback(
         && cached.request_data_check == response::RequestDataCheck::NotRequired
 }
 
+fn cached_response_cache_control_allows_fallback(headers: &HeaderMap) -> bool {
+    headers.get_all(CACHE_CONTROL).iter().all(|value| {
+        value.to_str().is_ok_and(|cache_control| {
+            cache_control.split(',').all(|directive| {
+                let name = directive.split('=').next().unwrap_or_default().trim();
+                !name.eq_ignore_ascii_case("private") && !name.eq_ignore_ascii_case("no-store")
+            })
+        })
+    })
+}
+
 pub(super) async fn cached_response_after_render_failure(
     state: &ServerState,
     cache_key: &str,
@@ -271,10 +282,12 @@ pub(super) async fn cached_response_after_render_failure(
     }
 
     let candidate = state.response_cache.candidate(cache_key).await?;
-    if !cached_response_request_data_allows_fallback(
-        &candidate.response.metadata,
-        request_context.metadata_uses_request_data(),
-    ) {
+    if !cached_response_cache_control_allows_fallback(&candidate.response.headers)
+        || !cached_response_request_data_allows_fallback(
+            &candidate.response.metadata,
+            request_context.metadata_uses_request_data(),
+        )
+    {
         return None;
     }
 
@@ -1462,10 +1475,12 @@ mod tests {
         time::Instant,
     };
 
+    use axum::http::{HeaderMap, HeaderValue, header::CACHE_CONTROL};
     use rustc_hash::FxHashMap;
 
     use super::{
         CachedMetadataState, CurrentMetadata, MetadataCacheHitDecision, MetadataCacheHitInput,
+        cached_response_cache_control_allows_fallback,
         cached_response_request_data_allows_fallback, can_skip_metadata_validation,
         metadata_cache_hit_decision, response_cache_key,
     };
@@ -1511,6 +1526,30 @@ mod tests {
         let cached = cached_metadata(RequestDataCheck::Unvalidated);
 
         assert!(!cached_response_request_data_allows_fallback(&cached, false));
+    }
+
+    #[test]
+    fn cached_response_after_render_failure_rejects_private_cache_control() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+
+        assert!(!cached_response_cache_control_allows_fallback(&headers));
+    }
+
+    #[test]
+    fn cached_response_after_render_failure_rejects_no_store_cache_control() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("public, no-store"));
+
+        assert!(!cached_response_cache_control_allows_fallback(&headers));
+    }
+
+    #[test]
+    fn cached_response_after_render_failure_allows_public_cache_control() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
+
+        assert!(cached_response_cache_control_allows_fallback(&headers));
     }
 
     #[test]
