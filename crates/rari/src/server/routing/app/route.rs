@@ -268,7 +268,6 @@ fn cache_control_allows_fallback(cache_control: &str) -> bool {
         };
         match name.to_ascii_lowercase().as_str() {
             "public" if value.is_none() => is_public = true,
-            "private" | "no-cache" | "no-store" => return false,
             "max-age" | "s-maxage" | "stale-while-revalidate" | "stale-if-error" => {
                 let Some(seconds) = value.and_then(|value| value.parse::<u64>().ok()) else {
                     return false;
@@ -328,7 +327,7 @@ fn prebuilt_response_allows_fallback(
 }
 
 fn cached_response_from_prebuilt(
-    cached: Arc<response::PrebuiltResponse>,
+    cached: &response::PrebuiltResponse,
 ) -> Option<response::CachedResponse> {
     let cache_control = HeaderValue::from_str(&cached.cache_control).ok()?;
     let vary = HeaderValue::from_str(&static_html_vary_header(None)).ok()?;
@@ -403,7 +402,7 @@ pub(super) async fn cached_response_after_render_failure(
         return None;
     }
 
-    cached_response_from_prebuilt(current)
+    cached_response_from_prebuilt(&current)
 }
 
 pub(super) async fn cached_html_response(
@@ -1993,7 +1992,6 @@ mod tests {
             .set(
                 rsc_key,
                 fallback_test_response("public, max-age=60", RequestDataCheck::NotRequired, b"rsc"),
-                60,
             )
             .await;
 
@@ -2099,7 +2097,7 @@ mod tests {
 
         use crate::{
             RscHtmlRenderer, RscRenderer,
-            rendering::layout::{component_dist_path, create_layout_context},
+            rendering::layout::{LayoutHtmlCache, component_dist_path, create_layout_context},
             runtime::JsExecutionRuntime,
             server::{
                 ServerState,
@@ -2154,7 +2152,6 @@ mod tests {
                     compressed_br: None,
                     compressed_gzip: None,
                 },
-                60,
             )
             .await;
 
