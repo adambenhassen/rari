@@ -1597,6 +1597,7 @@ mod tests {
 
     use super::{
         CachedMetadataState, CurrentMetadata, MetadataCacheHitDecision, MetadataCacheHitInput,
+        RequestContext,
         cached_request_data_allows_fallback, cached_response_after_render_failure,
         cached_response_cache_control_allows_fallback, can_skip_metadata_validation,
         metadata_cache_hit_decision, response_cache_key,
@@ -1788,13 +1789,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cached_response_after_render_failure_rechecks_an_untracked_replacement() {
+    async fn cached_response_after_render_failure_rechecks_an_untracked_replacement(
+    ) -> Result<(), serde_json::Error> {
         let candidate = fallback_test_response(
             "public, max-age=3600",
             RequestDataCheck::NotRequired,
             b"eligible response",
         );
-        let candidate_bytes = serde_json::to_vec(&candidate).expect("serialize candidate");
+        let candidate_bytes = serde_json::to_vec(&candidate)?;
         let replacements = [
             ("private, max-age=3600", RequestDataCheck::NotRequired, false),
             (
@@ -1811,14 +1813,12 @@ mod tests {
             let handler = Arc::new(ReplaceOnSecondReadHandler {
                 reads: AtomicUsize::new(0),
                 candidate: candidate_bytes.clone(),
-                replacement: serde_json::to_vec(&replacement).expect("serialize replacement"),
+                replacement: serde_json::to_vec(&replacement)?,
             });
             let response_cache =
-                ResponseCache::new_with_handler(CacheConfig::default(), handler.clone());
+                ResponseCache::new_with_handler(CacheConfig::default(), Arc::clone(&handler));
             let static_fast_cache = StaticFastCache::new();
-            let request_context = crate::server::middleware::request_context::RequestContext::new(
-                "/route".to_string(),
-            );
+            let request_context = RequestContext::new("/route".to_string());
 
             let fallback = cached_response_after_render_failure(
                 &response_cache,
@@ -1835,6 +1835,7 @@ mod tests {
                 assert_eq!(fallback.body, bytes::Bytes::from_static(b"replacement response"));
             }
         }
+        Ok(())
     }
 
     #[test]
@@ -2093,7 +2094,7 @@ mod tests {
 
         use axum::{body::to_bytes, http::StatusCode};
         use bytes::Bytes;
-        use tokio::fs;
+        use tokio::{fs, sync::Mutex};
 
         use crate::{
             RscHtmlRenderer, RscRenderer,
@@ -2182,7 +2183,7 @@ mod tests {
         );
         let runtime = Arc::new(JsExecutionRuntime::new(None));
         let state = ServerState {
-            renderer: Arc::new(tokio::sync::Mutex::new(RscRenderer::new(Arc::clone(&runtime)))),
+            renderer: Arc::new(Mutex::new(RscRenderer::new(Arc::clone(&runtime)))),
             js_runtime: Arc::clone(&runtime),
             ssr_renderer: Arc::new(RscHtmlRenderer::new(runtime)),
             config: Arc::new(Config::new(Mode::Production)),
