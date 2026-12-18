@@ -324,9 +324,7 @@ async fn warm_route(
         let body_bytes = bytes::Bytes::from(html);
 
         let cache_control_header = HeaderValue::from_str(cache_control).map_err(|error| {
-            RariError::internal(format!(
-                "Invalid Cache-Control for warmed route '{path}': {error}"
-            ))
+            RariError::internal(format!("Invalid Cache-Control for warmed route '{path}': {error}"))
         })?;
         let mut cache_headers = HeaderMap::new();
         cache_headers.insert(CACHE_CONTROL, cache_control_header);
