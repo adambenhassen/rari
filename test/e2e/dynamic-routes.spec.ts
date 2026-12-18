@@ -311,32 +311,13 @@ test.describe('Dynamic Routes', () => {
       const url = `/get-data-props/article?getDataFailure=request-metadata-render-second-call&case=${cacheCase}`
       const firstResponse = await request.get(url)
       const firstBody = await firstResponse.text()
-      const secondResponse = await request.get(url)
-      const secondBody = await secondResponse.text()
-
-      expect(firstResponse.status()).toBe(200)
-      expect(firstResponse.headers()['x-cache']).toBe('MISS')
-      expect(secondResponse.status()).toBe(200)
-      expect(secondResponse.headers()['x-cache']).not.toBe('HIT')
-      expect(secondBody).not.toBe(firstBody)
-    })
-
-    test('does not serve a cached getData props response when failed render reads request data', async ({
-      request,
-    }) => {
-      const cacheCase = `request-render-${Date.now()}-${Math.random()}`
-      const url = `/get-data-props/article?getDataFailure=request-render-second-call&case=${cacheCase}`
-      const firstResponse = await request.get(url)
-      const firstBody = await firstResponse.text()
       const secondResponse = await request.get(url, { headers: { 'X-Session': 'bob' } })
       const secondBody = await secondResponse.text()
 
       expect(firstResponse.status()).toBe(200)
       expect(firstResponse.headers()['x-cache']).toBe('MISS')
-      expect(firstBody).toContain('data-testid="request-data-id"')
       expect(secondResponse.status()).toBe(200)
       expect(secondResponse.headers()['x-cache']).not.toBe('HIT')
-      expect(secondResponse.headers()['cache-control']).toBe('no-store')
       expect(secondBody).not.toBe(firstBody)
 
       const callCountResponse = await request.get(

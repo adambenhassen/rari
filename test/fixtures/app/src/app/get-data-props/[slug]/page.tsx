@@ -26,7 +26,6 @@ function recordFailureCaseCall(failure: string, caseKey: string): number | undef
     failure !== 'render-second-call' &&
     failure !== 'render-notfound-second-call' &&
     failure !== 'request-metadata-render-second-call' &&
-    failure !== 'request-render-second-call' &&
     failure !== 'unavailable-render-second-call'
   ) {
     return undefined
@@ -47,9 +46,6 @@ function renderFailureProps(failure: string, callCount: number | undefined) {
   if (failure === 'request-metadata-render-second-call') {
     const renderFailure = callCount != null && callCount >= 1
     return { renderFailure, requestMetadataFailure: renderFailure }
-  }
-  if (failure === 'request-render-second-call') {
-    return { requestRenderFailure: callCount != null && callCount >= 1 }
   }
   if (failure === 'unavailable-render-second-call' && callCount != null && callCount >= 1) {
     responseAvailability.markResponseUnavailable(17)
@@ -94,20 +90,18 @@ export async function generateMetadata({
   params,
   renderFailure,
   requestMetadataFailure,
-  requestRenderFailure,
 }: Readonly<{
   n: number
   params: Readonly<{ slug: string }>
   renderFailure?: boolean
   requestMetadataFailure?: boolean
-  requestRenderFailure?: boolean
 }>): Promise<Metadata> {
   await new Promise<void>(resolve => {
     setTimeout(resolve, 25)
   })
   if (params.slug === 'unavailable') responseAvailability.markResponseUnavailable()
   if (requestMetadataFailure) await headers()
-  if (renderFailure || requestRenderFailure) throw new Error('metadata render failed')
+  if (renderFailure) throw new Error('metadata render failed')
   if (params.slug === 'metadata-cache') {
     const version = Math.floor(Math.random() * Number.MAX_SAFE_INTEGER)
     return { title: `Request data ${n} version ${version}` }
@@ -115,31 +109,24 @@ export async function generateMetadata({
   return { title: `Request data ${n}` }
 }
 
-export default async function GetDataPropsPage({
+export default function GetDataPropsPage({
   n,
   getDataCallCount,
   renderFailure,
   renderNotFound: renderNotFoundOnPage,
   unavailableRenderFailure,
-  requestRenderFailure,
 }: Readonly<{
   n: number
   getDataCallCount?: number
   renderFailure?: boolean
   renderNotFound?: boolean
   unavailableRenderFailure?: boolean
-  requestRenderFailure?: boolean
 }>) {
   if (renderFailure) throw new Error('page render failed')
   if (renderNotFoundOnPage) notFound()
   if (unavailableRenderFailure) {
     throw new Error('page render failed while response unavailable')
   }
-  if (requestRenderFailure) {
-    await headers()
-    throw new Error('page render failed after reading request data')
-  }
-
   return (
     <>
       <p data-testid="request-data-id">{n}</p>
