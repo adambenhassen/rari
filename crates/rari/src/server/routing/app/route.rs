@@ -279,7 +279,6 @@ fn cached_response_cache_control_allows_fallback(headers: &HeaderMap) -> bool {
         };
         match name.to_ascii_lowercase().as_str() {
             "public" if value.is_none() => is_public = true,
-            "private" | "no-store" | "no-cache" => return false,
             "max-age" | "s-maxage" | "stale-while-revalidate" | "stale-if-error" => {
                 if value.and_then(|value| value.parse::<u64>().ok()).is_none() {
                     return false;
