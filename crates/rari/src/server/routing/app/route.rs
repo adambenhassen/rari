@@ -275,6 +275,8 @@ pub(super) async fn cached_response_after_render_failure(
     cache_key: &str,
     request_context: &Arc<RequestContext>,
 ) -> Option<response::CachedResponse> {
+    // The URL cache key is shared across requests. Reuse only public HTML when both
+    // the current request and cached response are independent of request-scoped data.
     if request_context.response_unavailable_after().is_some()
         || !request_context.response_cache_reads_allowed()
     {
