@@ -384,8 +384,16 @@ test.describe('Dynamic Routes', () => {
         expect(secondResponse.headers()['x-cache']).not.toBe('HIT')
       })
 
-      test('serves a public warmup response after a render failure', async ({ request }) => {
+      test('serves a public warmup response after a render failure', async ({
+        request,
+      }, testInfo) => {
+        test.skip(
+          testInfo.project.name !== 'Desktop Chrome',
+          'warmup counter is shared by projects',
+        )
         const url = '/get-data-props/public-warmup-fallback'
+        const resetResponse = await request.get(`${url}?getDataFailure=reset-warmup-fallback-count`)
+        expect(resetResponse.status()).toBe(200)
         const firstResponse = await request.get(url)
         const firstBody = await firstResponse.text()
         const secondResponse = await request.get(url)
@@ -395,6 +403,7 @@ test.describe('Dynamic Routes', () => {
         expect(firstResponse.headers()['cache-control']).toBe('public, max-age=3600')
         expect(secondResponse.status()).toBe(200)
         expect(secondResponse.headers()['x-cache']).toBe('HIT')
+        expect(secondResponse.headers().vary.toLowerCase()).toContain('accept-encoding')
         expect(await secondResponse.text()).toBe(firstBody)
 
         const pageCallCountResponse = await request.get(
@@ -409,8 +418,14 @@ test.describe('Dynamic Routes', () => {
 
       test('does not serve a private warmup response after a render failure', async ({
         request,
-      }) => {
+      }, testInfo) => {
+        test.skip(
+          testInfo.project.name !== 'Desktop Chrome',
+          'warmup counter is shared by projects',
+        )
         const url = '/get-data-props/private-warmup-fallback'
+        const resetResponse = await request.get(`${url}?getDataFailure=reset-warmup-fallback-count`)
+        expect(resetResponse.status()).toBe(200)
         const firstResponse = await request.get(url)
         const firstBody = await firstResponse.text()
         const secondResponse = await request.get(url)

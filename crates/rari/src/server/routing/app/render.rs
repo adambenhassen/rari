@@ -268,6 +268,7 @@ pub struct RenderOptions<'a> {
     pub(crate) request_context: Arc<RequestContext>,
     /// `None` disables stale-response fallback during cache warmup.
     pub(crate) fallback_cache_key: Option<String>,
+    pub(crate) fallback_fast_cache_key: Option<String>,
     pub(crate) client_etag: Option<&'a str>,
 }
 
@@ -748,8 +749,13 @@ pub async fn render_synchronous(
     mut context: LayoutRenderContext,
     options: RenderOptions<'_>,
 ) -> Result<Response, StatusCode> {
-    let RenderOptions { accept_encoding, request_context, fallback_cache_key, client_etag } =
-        options;
+    let RenderOptions {
+        accept_encoding,
+        request_context,
+        fallback_cache_key,
+        fallback_fast_cache_key,
+        client_etag,
+    } = options;
     let layout_renderer = LayoutRenderer::with_shared_cache(
         Arc::clone(&state.renderer),
         Arc::clone(&state.layout_html_cache),
@@ -805,8 +811,10 @@ pub async fn render_synchronous(
                     && !is_rari_page_not_found(&e)
                     && let Some(cache_key) = fallback_cache_key.as_deref()
                     && let Some(cached) = super::route::cached_response_after_render_failure(
-                        &state,
+                        &state.response_cache,
+                        &state.static_fast_cache,
                         cache_key,
+                        fallback_fast_cache_key.as_deref(),
                         &request_context,
                     )
                     .await
@@ -935,8 +943,13 @@ pub async fn render_streaming_with_layout(
     options: RenderOptions<'_>,
     metadata_rx: Option<oneshot::Receiver<Option<PageMetadata>>>,
 ) -> Result<Response, StatusCode> {
-    let RenderOptions { accept_encoding, request_context, fallback_cache_key, client_etag } =
-        options;
+    let RenderOptions {
+        accept_encoding,
+        request_context,
+        fallback_cache_key,
+        fallback_fast_cache_key,
+        client_etag,
+    } = options;
     let layout_count = route_match.layouts.len();
     let is_not_found = route_match.not_found.is_some();
 
@@ -988,7 +1001,13 @@ pub async fn render_streaming_with_layout(
                 state,
                 route_match,
                 context,
-                RenderOptions { accept_encoding, request_context, fallback_cache_key, client_etag },
+                RenderOptions {
+                    accept_encoding,
+                    request_context,
+                    fallback_cache_key,
+                    fallback_fast_cache_key,
+                    client_etag,
+                },
             )
             .await;
         }

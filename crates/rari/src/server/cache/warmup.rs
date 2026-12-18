@@ -25,7 +25,10 @@ use crate::{
         middleware::request_context::RequestContext,
         routing::{
             AppRouteMatch, AppRouter,
-            app::{collect_page_metadata, wrap_html_with_metadata},
+            app::{
+                cache::insert_response_cache_vary_header, collect_page_metadata,
+                wrap_html_with_metadata,
+            },
             types::ParamValue,
         },
     },
@@ -328,6 +331,7 @@ async fn warm_route(
         })?;
         let mut cache_headers = HeaderMap::new();
         cache_headers.insert(CACHE_CONTROL, cache_control_header);
+        insert_response_cache_vary_header(&mut cache_headers, None, true);
 
         let (compressed_gzip, compressed_zstd, compressed_br) =
             compress_all_encodings(body_bytes.clone(), CompressionProfile::Precompressed).await;

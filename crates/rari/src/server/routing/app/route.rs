@@ -248,15 +248,45 @@ fn fast_cache_response(
     builder.body(Body::from(body)).expect("Valid fast-path response")
 }
 
-fn cached_response_request_data_allows_fallback(
-    cached: &response::CacheMetadata,
+fn cached_request_data_allows_fallback(
+    request_data_check: &response::RequestDataCheck,
     metadata_uses_request_data: bool,
 ) -> bool {
     // Tracked request-data reads in getData and body rendering disable shared-cache reads
     // and writes. Metadata is the exception, but equality does not prove the HTML body
     // is request-independent.
-    !metadata_uses_request_data
-        && cached.request_data_check == response::RequestDataCheck::NotRequired
+    !metadata_uses_request_data && request_data_check == &response::RequestDataCheck::NotRequired
+}
+
+fn cache_control_allows_fallback(cache_control: &str) -> bool {
+    let mut is_public = false;
+    let mut has_shared_freshness = false;
+    for directive in cache_control.split(',') {
+        let (name, value) = match directive.trim().split_once('=') {
+            Some((name, value)) => (name.trim(), Some(value.trim())),
+            None => (directive.trim(), None),
+        };
+        match name.to_ascii_lowercase().as_str() {
+            "public" if value.is_none() => is_public = true,
+            "private" | "no-cache" | "no-store" => return false,
+            "max-age" | "s-maxage" | "stale-while-revalidate" | "stale-if-error" => {
+                let Some(seconds) = value.and_then(|value| value.parse::<u64>().ok()) else {
+                    return false;
+                };
+                if name.eq_ignore_ascii_case("s-maxage") && seconds > 0 {
+                    has_shared_freshness = true;
+                }
+            }
+            "immutable" | "must-revalidate" | "proxy-revalidate" | "no-transform" => {
+                if value.is_some() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+
+    is_public || has_shared_freshness
 }
 
 fn cached_response_cache_control_allows_fallback(headers: &HeaderMap) -> bool {
@@ -271,35 +301,80 @@ fn cached_response_cache_control_allows_fallback(headers: &HeaderMap) -> bool {
         return false;
     };
 
-    let mut is_public = false;
-    for directive in cache_control.split(',') {
-        let (name, value) = match directive.trim().split_once('=') {
-            Some((name, value)) => (name.trim(), Some(value.trim())),
-            None => (directive.trim(), None),
-        };
-        match name.to_ascii_lowercase().as_str() {
-            "public" if value.is_none() => is_public = true,
-            "max-age" | "s-maxage" | "stale-while-revalidate" | "stale-if-error" => {
-                if value.and_then(|value| value.parse::<u64>().ok()).is_none() {
-                    return false;
-                }
-            }
-            "immutable" | "must-revalidate" | "proxy-revalidate" | "no-transform" => {
-                if value.is_some() {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
+    cache_control_allows_fallback(cache_control)
+}
+
+fn cached_response_allows_fallback(
+    cached: &response::CachedResponse,
+    request_context: &RequestContext,
+) -> bool {
+    cached_response_cache_control_allows_fallback(&cached.headers)
+        && cached_request_data_allows_fallback(
+            &cached.metadata.request_data_check,
+            request_context.metadata_uses_request_data(),
+        )
+}
+
+fn prebuilt_response_allows_fallback(
+    cached: &response::PrebuiltResponse,
+    request_context: &RequestContext,
+) -> bool {
+    !cached.is_not_found
+        && cache_control_allows_fallback(&cached.cache_control)
+        && cached_request_data_allows_fallback(
+            &cached.request_data_check,
+            request_context.metadata_uses_request_data(),
+        )
+}
+
+fn cached_response_from_prebuilt(
+    cached: Arc<response::PrebuiltResponse>,
+) -> Option<response::CachedResponse> {
+    let cache_control = HeaderValue::from_str(&cached.cache_control).ok()?;
+    let vary = HeaderValue::from_str(&static_html_vary_header(None)).ok()?;
+    let mut headers = HeaderMap::new();
+    headers.insert(CACHE_CONTROL, cache_control);
+    headers.insert("vary", vary);
+
+    Some(response::CachedResponse {
+        body: cached.identity.clone(),
+        headers,
+        metadata: response::CacheMetadata {
+            cached_at: cached.cached_at,
+            ttl: response::RouteCachePolicy::max_age_from_cache_control(&cached.cache_control)
+                .unwrap_or_else(|| response::RouteCachePolicy::default().ttl),
+            etag: Some(cached.etag.clone()),
+            tags: cached.tags.clone(),
+            has_page_data: cached.has_page_data,
+            has_dynamic_metadata: cached.has_dynamic_metadata,
+            request_data_check: cached.request_data_check.clone(),
+        },
+        compressed_zstd: cached.zstd.clone(),
+        compressed_br: cached.br.clone(),
+        compressed_gzip: cached.gzip.clone(),
+    })
+}
+
+async fn validated_response_after_render_failure(
+    response_cache: &response::ResponseCache,
+    cache_key: &str,
+    request_context: &RequestContext,
+) -> Option<response::CachedResponse> {
+    let candidate = response_cache.candidate(cache_key).await?;
+    if !cached_response_allows_fallback(&candidate.response, request_context) {
+        return None;
     }
 
-    is_public
+    let cached = response_cache.validate_candidate(cache_key, candidate).await?;
+    cached_response_allows_fallback(&cached, request_context).then_some(cached)
 }
 
 pub(super) async fn cached_response_after_render_failure(
-    state: &ServerState,
+    response_cache: &response::ResponseCache,
+    static_fast_cache: &response::StaticFastCache,
     cache_key: &str,
-    request_context: &Arc<RequestContext>,
+    fast_cache_key: Option<&str>,
+    request_context: &RequestContext,
 ) -> Option<response::CachedResponse> {
     // The URL cache key is shared across requests. Reuse only public HTML when both
     // the current request and cached response are independent of request-scoped data.
@@ -309,17 +384,26 @@ pub(super) async fn cached_response_after_render_failure(
         return None;
     }
 
-    let candidate = state.response_cache.candidate(cache_key).await?;
-    if !cached_response_cache_control_allows_fallback(&candidate.response.headers)
-        || !cached_response_request_data_allows_fallback(
-            &candidate.response.metadata,
-            request_context.metadata_uses_request_data(),
-        )
+    if let Some(cached) =
+        validated_response_after_render_failure(response_cache, cache_key, request_context).await
+    {
+        return Some(cached);
+    }
+
+    let fast_cache_key = fast_cache_key?;
+    let candidate = static_fast_cache.get(fast_cache_key)?;
+    if !prebuilt_response_allows_fallback(&candidate, request_context) {
+        return None;
+    }
+
+    let current = static_fast_cache.get(fast_cache_key)?;
+    if !Arc::ptr_eq(&candidate, &current)
+        || !prebuilt_response_allows_fallback(&current, request_context)
     {
         return None;
     }
 
-    state.response_cache.validate_candidate(cache_key, candidate).await
+    cached_response_from_prebuilt(current)
 }
 
 pub(super) async fn cached_html_response(
@@ -1021,6 +1105,7 @@ pub async fn handle_app_route(
                         accept_encoding,
                         request_context: Arc::clone(&request_context),
                         fallback_cache_key,
+                        fallback_fast_cache_key: deferred_fast_key.clone(),
                         client_etag,
                     },
                     Some(metadata_rx),
@@ -1249,8 +1334,10 @@ pub async fn handle_app_route(
                             && route_match.not_found.is_none()
                             && !is_rari_page_not_found(&e)
                             && let Some(cached) = cached_response_after_render_failure(
-                                &state,
+                                &state.response_cache,
+                                &state.static_fast_cache,
                                 &cache_key,
+                                deferred_fast_key.as_deref(),
                                 &request_context,
                             )
                             .await
@@ -1499,7 +1586,10 @@ pub async fn handle_app_route(
 mod tests {
     use std::{
         env,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
         time::Instant,
     };
 
@@ -1508,11 +1598,92 @@ mod tests {
 
     use super::{
         CachedMetadataState, CurrentMetadata, MetadataCacheHitDecision, MetadataCacheHitInput,
-        cached_response_cache_control_allows_fallback,
-        cached_response_request_data_allows_fallback, can_skip_metadata_validation,
+        cached_request_data_allows_fallback, cached_response_after_render_failure,
+        cached_response_cache_control_allows_fallback, can_skip_metadata_validation,
         metadata_cache_hit_decision, response_cache_key,
     };
-    use crate::server::cache::response::{self, RequestDataCheck};
+    use crate::server::cache::{
+        handler::{CacheError, CacheHandler, SetOutcome},
+        response::{self, CacheConfig, RequestDataCheck, ResponseCache, StaticFastCache},
+    };
+
+    #[derive(Debug)]
+    struct ReplaceOnSecondReadHandler {
+        reads: AtomicUsize,
+        candidate: Vec<u8>,
+        replacement: Vec<u8>,
+    }
+
+    #[async_trait::async_trait]
+    impl CacheHandler for ReplaceOnSecondReadHandler {
+        async fn get(&self, _key: &str) -> Result<Option<Vec<u8>>, CacheError> {
+            let bytes = match self.reads.fetch_add(1, Ordering::Relaxed) {
+                0 => &self.candidate,
+                _ => &self.replacement,
+            };
+            Ok(Some(bytes.clone()))
+        }
+
+        async fn set(
+            &self,
+            _key: &str,
+            _value: Vec<u8>,
+            _ttl_secs: u64,
+        ) -> Result<SetOutcome, CacheError> {
+            Ok(SetOutcome::default())
+        }
+
+        async fn set_with_tags(
+            &self,
+            _key: &str,
+            _value: Vec<u8>,
+            _ttl_secs: u64,
+            _tags: &[String],
+        ) -> Result<SetOutcome, CacheError> {
+            Ok(SetOutcome::default())
+        }
+
+        async fn invalidate(&self, _key: &str) -> Result<bool, CacheError> {
+            Ok(false)
+        }
+
+        async fn invalidate_by_tag(&self, _tag: &str) -> Result<(), CacheError> {
+            Ok(())
+        }
+
+        async fn clear(&self) -> Result<(), CacheError> {
+            Ok(())
+        }
+
+        fn get_all_keys(&self) -> Vec<String> {
+            vec!["response:route".to_string()]
+        }
+    }
+
+    fn fallback_test_response(
+        cache_control: &'static str,
+        request_data_check: RequestDataCheck,
+        body: &'static [u8],
+    ) -> response::CachedResponse {
+        let mut headers = HeaderMap::new();
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+        response::CachedResponse {
+            body: bytes::Bytes::from_static(body),
+            headers,
+            metadata: response::CacheMetadata {
+                cached_at: Instant::now(),
+                ttl: 60,
+                etag: None,
+                tags: Vec::new(),
+                has_page_data: true,
+                has_dynamic_metadata: true,
+                request_data_check,
+            },
+            compressed_zstd: None,
+            compressed_br: None,
+            compressed_gzip: None,
+        }
+    }
 
     fn cached_metadata(request_data_check: RequestDataCheck) -> response::CacheMetadata {
         response::CacheMetadata {
@@ -1530,14 +1701,14 @@ mod tests {
     fn cached_response_after_render_failure_allows_request_independent_metadata() {
         let cached = cached_metadata(RequestDataCheck::NotRequired);
 
-        assert!(cached_response_request_data_allows_fallback(&cached, false));
+        assert!(cached_request_data_allows_fallback(&cached.request_data_check, false));
     }
 
     #[test]
     fn cached_response_after_render_failure_rejects_current_request_metadata() {
         let cached = cached_metadata(RequestDataCheck::NotRequired);
 
-        assert!(!cached_response_request_data_allows_fallback(&cached, true));
+        assert!(!cached_request_data_allows_fallback(&cached.request_data_check, true));
     }
 
     #[test]
@@ -1546,14 +1717,14 @@ mod tests {
             "title": "Alice"
         })));
 
-        assert!(!cached_response_request_data_allows_fallback(&cached, false));
+        assert!(!cached_request_data_allows_fallback(&cached.request_data_check, false));
     }
 
     #[test]
     fn cached_response_after_render_failure_rejects_unvalidated_metadata() {
         let cached = cached_metadata(RequestDataCheck::Unvalidated);
 
-        assert!(!cached_response_request_data_allows_fallback(&cached, false));
+        assert!(!cached_request_data_allows_fallback(&cached.request_data_check, false));
     }
 
     #[test]
@@ -1581,6 +1752,27 @@ mod tests {
     }
 
     #[test]
+    fn cached_response_after_render_failure_allows_shared_freshness_without_public() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=0, s-maxage=3600"));
+
+        assert!(cached_response_cache_control_allows_fallback(&headers));
+        assert_eq!(
+            response::RouteCachePolicy::from_cache_control("max-age=0, s-maxage=3600", "/x").ttl,
+            3600
+        );
+    }
+
+    #[test]
+    fn cached_response_after_render_failure_rejects_private_shared_freshness() {
+        let mut headers = HeaderMap::new();
+        headers
+            .insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=0, s-maxage=3600"));
+
+        assert!(!cached_response_cache_control_allows_fallback(&headers));
+    }
+
+    #[test]
     fn cached_response_after_render_failure_rejects_missing_cache_control() {
         assert!(!cached_response_cache_control_allows_fallback(&HeaderMap::new()));
     }
@@ -1594,6 +1786,56 @@ mod tests {
         );
 
         assert!(!cached_response_cache_control_allows_fallback(&headers));
+    }
+
+    #[tokio::test]
+    async fn cached_response_after_render_failure_rechecks_an_untracked_replacement() {
+        let candidate = fallback_test_response(
+            "public, max-age=3600",
+            RequestDataCheck::NotRequired,
+            b"eligible response",
+        );
+        let candidate_bytes = serde_json::to_vec(&candidate).expect("serialize candidate");
+        let replacements = [
+            ("private, max-age=3600", RequestDataCheck::NotRequired, false),
+            (
+                "public, max-age=3600",
+                RequestDataCheck::Validated(serde_json::json!({"title": "request scoped"})),
+                false,
+            ),
+            ("public, max-age=3600", RequestDataCheck::NotRequired, true),
+        ];
+
+        for (cache_control, request_data_check, expected_hit) in replacements {
+            let replacement =
+                fallback_test_response(cache_control, request_data_check, b"replacement response");
+            let handler = Arc::new(ReplaceOnSecondReadHandler {
+                reads: AtomicUsize::new(0),
+                candidate: candidate_bytes.clone(),
+                replacement: serde_json::to_vec(&replacement).expect("serialize replacement"),
+            });
+            let response_cache =
+                ResponseCache::new_with_handler(CacheConfig::default(), handler.clone());
+            let static_fast_cache = StaticFastCache::new();
+            let request_context = crate::server::middleware::request_context::RequestContext::new(
+                "/route".to_string(),
+            );
+
+            let fallback = cached_response_after_render_failure(
+                &response_cache,
+                &static_fast_cache,
+                "route",
+                None,
+                &request_context,
+            )
+            .await;
+
+            assert_eq!(fallback.is_some(), expected_hit);
+            assert_eq!(handler.reads.load(Ordering::Relaxed), 2);
+            if let Some(fallback) = fallback {
+                assert_eq!(fallback.body, bytes::Bytes::from_static(b"replacement response"));
+            }
+        }
     }
 
     #[test]
@@ -1673,7 +1915,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deferred_fast_cache_survives_regular_entry_eviction_during_metadata_outage()
+    async fn deferred_fast_cache_survives_rsc_eviction_during_render_failure()
     -> Result<(), &'static str> {
         use std::{sync::Arc, time::Instant};
 
@@ -1710,22 +1952,26 @@ mod tests {
         fs::write(
             &page_module,
             "export async function getData() { return { props: { cached: true } } }\n\
-             export async function generateMetadata() { markResponseUnavailable(47); return { title: 'Available from cache' } }\n\
-             export default function Page() { return null }\n",
+             export async function generateMetadata() { throw new Error('forced metadata failure') }\n\
+             export default function Page() { throw new Error('forced page failure') }\n",
         )
         .await
         .map_err(|_| "write page module")?;
 
-        let response_cache =
-            Arc::new(response::ResponseCache::new(response::CacheConfig::default()));
+        let response_cache = Arc::new(response::ResponseCache::new(response::CacheConfig {
+            max_entries: 1,
+            ..Default::default()
+        }));
         let request_data_check = RequestDataCheck::NotRequired;
         let response_key = response_cache_key(path, None, None, None);
+        let mut response_headers = HeaderMap::new();
+        response_headers.insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=60"));
         response_cache
             .set(
                 response_key.clone(),
                 response::CachedResponse {
                     body: Bytes::from_static(b"html"),
-                    headers: HeaderMap::new(),
+                    headers: response_headers,
                     metadata: response::CacheMetadata {
                         cached_at: Instant::now(),
                         ttl: 60,
@@ -1739,6 +1985,15 @@ mod tests {
                     compressed_br: None,
                     compressed_gzip: None,
                 },
+            )
+            .await;
+
+        let rsc_key = response_cache_key(path, None, Some("rsc"), None);
+        response_cache
+            .set(
+                rsc_key,
+                fallback_test_response("public, max-age=60", RequestDataCheck::NotRequired, b"rsc"),
+                60,
             )
             .await;
 
@@ -1767,7 +2022,6 @@ mod tests {
             10,
         );
 
-        response_cache.invalidate(&response_key).await;
         assert!(response_cache.candidate(&response_key).await.is_none());
         assert!(static_fast_cache.get(&fast_key).is_some());
 
@@ -1821,11 +2075,157 @@ mod tests {
         .map_err(|_| "handle deferred fast-cache route")?;
         assert_eq!(route_response.status(), StatusCode::OK);
         assert_eq!(route_response.headers()["x-cache"], "HIT");
-        assert_eq!(route_response.headers()[CACHE_CONTROL], "no-store");
+        assert_eq!(route_response.headers()[CACHE_CONTROL], "public, max-age=60");
         let body = to_bytes(route_response.into_body(), usize::MAX)
             .await
             .map_err(|_| "read cached response body")?;
         assert_eq!(body, Bytes::from_static(b"cached from fast tier"));
+
+        fs::remove_file(&page_module).await.map_err(|_| "remove test page module")?;
+        fs::remove_dir_all(page_module_parent)
+            .await
+            .map_err(|_| "remove test page module directory")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn synchronous_render_failure_serves_seeded_public_response() -> Result<(), &'static str>
+    {
+        use std::{sync::Arc, time::Instant};
+
+        use axum::{body::to_bytes, http::StatusCode};
+        use bytes::Bytes;
+        use tokio::fs;
+
+        use crate::{
+            RscHtmlRenderer, RscRenderer,
+            rendering::layout::{component_dist_path, create_layout_context},
+            runtime::JsExecutionRuntime,
+            server::{
+                ServerState,
+                cache::{CacheHandlerRegistry, handler::MemoryCacheHandler},
+                config::{Config, Mode},
+                host::types::FallbackHtmlCache,
+                middleware::request_context::RequestContext,
+                routing::app_router::{AppRouteEntry, AppRouteManifest, AppRouter},
+            },
+        };
+
+        static NEXT_ROUTE_ID: AtomicUsize = AtomicUsize::new(0);
+
+        let path = "/__synchronous_render_fallback_test";
+        let project_root = env::current_dir().map_err(|_| "read project root")?;
+        let route_id = NEXT_ROUTE_ID.fetch_add(1, Ordering::Relaxed);
+        let route_file = format!("__synchronous_render_fallback_{route_id}/page.tsx");
+        let page_module = component_dist_path(&project_root.join("dist/server"), &route_file);
+        let page_module_parent = page_module.parent().ok_or("page module has no parent")?;
+        fs::create_dir_all(page_module_parent).await.map_err(|_| "create page module directory")?;
+        fs::write(
+            &page_module,
+            "export async function generateMetadata() { throw new Error('forced metadata failure') }\n\
+             export default function Page() { throw new Error('forced page failure') }\n",
+        )
+        .await
+        .map_err(|_| "write page module")?;
+
+        let response_cache = Arc::new(ResponseCache::new(CacheConfig::default()));
+        let response_key = response_cache_key(path, None, None, None);
+        response_cache
+            .set(
+                response_key.clone(),
+                response::CachedResponse {
+                    body: Bytes::from_static(b"seeded public response"),
+                    headers: {
+                        let mut headers = HeaderMap::new();
+                        headers
+                            .insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=60"));
+                        headers
+                    },
+                    metadata: response::CacheMetadata {
+                        cached_at: Instant::now(),
+                        ttl: 60,
+                        etag: None,
+                        tags: Vec::new(),
+                        has_page_data: true,
+                        has_dynamic_metadata: true,
+                        request_data_check: RequestDataCheck::NotRequired,
+                    },
+                    compressed_zstd: None,
+                    compressed_br: None,
+                    compressed_gzip: None,
+                },
+                60,
+            )
+            .await;
+
+        let app_router = Arc::new(AppRouter::new(AppRouteManifest {
+            routes: vec![AppRouteEntry {
+                path: path.to_string(),
+                file_path: route_file,
+                component_id: None,
+                css: Vec::new(),
+                segments: Vec::new(),
+                params: Vec::new(),
+                is_dynamic: false,
+                static_params: None,
+            }],
+            layouts: Vec::new(),
+            loading: Vec::new(),
+            errors: Vec::new(),
+            not_found: Vec::new(),
+            templates: Vec::new(),
+            generated: "test".to_string(),
+        }));
+        let route_match = app_router.match_route(path).map_err(|_| "match test route")?;
+        let context = create_layout_context(
+            route_match.params.clone(),
+            FxHashMap::default(),
+            FxHashMap::default(),
+            route_match.pathname.clone(),
+        );
+        let runtime = Arc::new(JsExecutionRuntime::new(None));
+        let state = ServerState {
+            renderer: Arc::new(tokio::sync::Mutex::new(RscRenderer::new(Arc::clone(&runtime)))),
+            js_runtime: Arc::clone(&runtime),
+            ssr_renderer: Arc::new(RscHtmlRenderer::new(runtime)),
+            config: Arc::new(Config::new(Mode::Production)),
+            app_router: Some(app_router),
+            api_route_handler: None,
+            html_cache: FallbackHtmlCache::default(),
+            layout_html_cache: Arc::new(LayoutHtmlCache::new()),
+            response_cache,
+            static_fast_cache: Arc::new(StaticFastCache::new()),
+            warmup_generations: Arc::default(),
+            og_generator: None,
+            app_icons: Arc::new(Vec::new()),
+            project_root,
+            image_optimizer: None,
+            cache_registry: Arc::new(CacheHandlerRegistry::default_with_memory()),
+            image_handler: Arc::new(MemoryCacheHandler::default()),
+        };
+        let request_context = Arc::new(RequestContext::new(path.to_string()));
+
+        let response = super::super::render::render_synchronous(
+            Arc::new(state),
+            route_match,
+            context,
+            super::RenderOptions {
+                accept_encoding: None,
+                request_context,
+                fallback_cache_key: Some(response_key),
+                fallback_fast_cache_key: None,
+                client_etag: None,
+            },
+        )
+        .await
+        .map_err(|_| "render synchronous fallback")?;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-cache"], "HIT");
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .map_err(|_| "read cached response body")?;
+        assert_eq!(body, Bytes::from_static(b"seeded public response"));
 
         fs::remove_file(&page_module).await.map_err(|_| "remove test page module")?;
         fs::remove_dir_all(page_module_parent)

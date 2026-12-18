@@ -79,6 +79,21 @@ function shouldFailWarmupFallback(slug: string): boolean {
   return warmupCallCount >= 1
 }
 
+function resetWarmupFallbackCounter(slug: string): void {
+  if (slug !== 'public-warmup-fallback' && slug !== 'private-warmup-fallback') return
+
+  callsByWarmupFallbackSlug.set(slug, 0)
+}
+
+function warmupFallbackRenderFailure(slug: string, failure: string): boolean {
+  if (failure === 'reset-warmup-fallback-count') {
+    resetWarmupFallbackCounter(slug)
+    return false
+  }
+
+  return shouldFailWarmupFallback(slug)
+}
+
 export function getData({ params, searchParams }: Readonly<PageProps>) {
   const slug = String(params.slug)
   if (slug === 'warmup-failure') throw new Error('getData failed during warmup')
@@ -110,7 +125,7 @@ export function getData({ params, searchParams }: Readonly<PageProps>) {
     caseKey: String(searchParams.case),
     ...(getDataCallCount != null ? { getDataCallCount } : {}),
     ...renderFailureProps(failure, callCount),
-    ...(shouldFailWarmupFallback(slug) ? { renderFailure: true } : {}),
+    ...(warmupFallbackRenderFailure(slug, failure) ? { renderFailure: true } : {}),
   }
 
   return { props }
