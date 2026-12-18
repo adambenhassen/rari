@@ -1597,8 +1597,7 @@ mod tests {
 
     use super::{
         CachedMetadataState, CurrentMetadata, MetadataCacheHitDecision, MetadataCacheHitInput,
-        RequestContext,
-        cached_request_data_allows_fallback, cached_response_after_render_failure,
+        RequestContext, cached_request_data_allows_fallback, cached_response_after_render_failure,
         cached_response_cache_control_allows_fallback, can_skip_metadata_validation,
         metadata_cache_hit_decision, response_cache_key,
     };
@@ -1789,8 +1788,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cached_response_after_render_failure_rechecks_an_untracked_replacement(
-    ) -> Result<(), serde_json::Error> {
+    async fn cached_response_after_render_failure_rechecks_an_untracked_replacement()
+    -> Result<(), serde_json::Error> {
         let candidate = fallback_test_response(
             "public, max-age=3600",
             RequestDataCheck::NotRequired,
