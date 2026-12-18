@@ -6,7 +6,7 @@ use std::{
     time::Instant,
 };
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue, header::CACHE_CONTROL};
 use dashmap::DashMap;
 use futures::stream::{self, StreamExt};
 use rari_error::RariError;
@@ -323,6 +323,14 @@ async fn warm_route(
         let merged_tags = super::merge_page_cache_tags(state, cache_policy.tags.clone()).await;
         let body_bytes = bytes::Bytes::from(html);
 
+        let cache_control_header = HeaderValue::from_str(cache_control).map_err(|error| {
+            RariError::internal(format!(
+                "Invalid Cache-Control for warmed route '{path}': {error}"
+            ))
+        })?;
+        let mut cache_headers = HeaderMap::new();
+        cache_headers.insert(CACHE_CONTROL, cache_control_header);
+
         let (compressed_gzip, compressed_zstd, compressed_br) =
             compress_all_encodings(body_bytes.clone(), CompressionProfile::Precompressed).await;
 
@@ -349,7 +357,7 @@ async fn warm_route(
             prebuilt,
             response: response::CachedResponse {
                 body: body_bytes,
-                headers: HeaderMap::new(),
+                headers: cache_headers,
                 metadata: response::CacheMetadata {
                     cached_at: Instant::now(),
                     ttl: cache_policy.ttl,

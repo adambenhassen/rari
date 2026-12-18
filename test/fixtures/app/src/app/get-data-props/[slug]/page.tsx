@@ -13,11 +13,16 @@ export function generateStaticParams() {
     { slug: 'unavailable' },
     { slug: 'fast-cache' },
     { slug: 'warmup-failure' },
+    { slug: 'public-warmup-fallback' },
+    { slug: 'private-warmup-fallback' },
   ]
 }
 
 const callsByCase = new Map<string, number>()
 const callsBySlug = new Map<string, number>()
+const callsByWarmupFallbackSlug = new Map<string, number>()
+const pageCallsByCase = new Map<string, number>()
+const pageCallsBySlug = new Map<string, number>()
 
 function recordFailureCaseCall(failure: string, caseKey: string): number | undefined {
   if (
@@ -25,7 +30,7 @@ function recordFailureCaseCall(failure: string, caseKey: string): number | undef
     failure !== 'second-notfound' &&
     failure !== 'render-second-call' &&
     failure !== 'render-notfound-second-call' &&
-    failure !== 'request-metadata-render-second-call' &&
+    failure !== 'page-request-data-render-second-call' &&
     failure !== 'unavailable-render-second-call'
   ) {
     return undefined
@@ -43,15 +48,35 @@ function renderFailureProps(failure: string, callCount: number | undefined) {
   if (failure === 'render-notfound-second-call') {
     return { renderNotFound: callCount != null && callCount >= 1 }
   }
-  if (failure === 'request-metadata-render-second-call') {
+  if (failure === 'page-request-data-render-second-call') {
     const renderFailure = callCount != null && callCount >= 1
-    return { renderFailure, requestMetadataFailure: renderFailure }
+    return { renderFailure, pageRequestDataFailure: renderFailure }
   }
   if (failure === 'unavailable-render-second-call' && callCount != null && callCount >= 1) {
     responseAvailability.markResponseUnavailable(17)
     return { unavailableRenderFailure: true }
   }
   return {}
+}
+
+function pageCallCountProps(failure: string, slug: string, caseKey: string) {
+  if (failure === 'read-page-call-count') {
+    const pageCallCount = pageCallsByCase.get(caseKey) ?? 0
+    return { props: { n: pageCallCount, pageCallCount } }
+  }
+  if (failure === 'read-warmup-page-call-count') {
+    const pageCallCount = pageCallsBySlug.get(slug) ?? 0
+    return { props: { n: pageCallCount, pageCallCount } }
+  }
+  return undefined
+}
+
+function shouldFailWarmupFallback(slug: string): boolean {
+  if (slug !== 'public-warmup-fallback' && slug !== 'private-warmup-fallback') return false
+
+  const warmupCallCount = callsByWarmupFallbackSlug.get(slug) ?? 0
+  callsByWarmupFallbackSlug.set(slug, warmupCallCount + 1)
+  return warmupCallCount >= 1
 }
 
 export function getData({ params, searchParams }: Readonly<PageProps>) {
@@ -71,15 +96,21 @@ export function getData({ params, searchParams }: Readonly<PageProps>) {
   if (failure === 'read-render-call-count') {
     return { props: { n: callsByCase.get(String(searchParams.case)) ?? 0 } }
   }
-  const callCount = recordFailureCaseCall(failure, String(searchParams.case))
+  const caseKey = String(searchParams.case)
+  const pageCallCount = pageCallCountProps(failure, slug, caseKey)
+  if (pageCallCount != null) return pageCallCount
+  const callCount = recordFailureCaseCall(failure, caseKey)
   if (failure === 'second-call' && callCount === 1) throw new Error('getData failed on second call')
   if (failure === 'second-notfound' && callCount != null && callCount >= 1) {
     return { notFound: true }
   }
   const props = {
     n: slug === 'metadata-cache' ? 42 : Math.floor(Math.random() * Number.MAX_SAFE_INTEGER),
+    slug,
+    caseKey: String(searchParams.case),
     ...(getDataCallCount != null ? { getDataCallCount } : {}),
     ...renderFailureProps(failure, callCount),
+    ...(shouldFailWarmupFallback(slug) ? { renderFailure: true } : {}),
   }
 
   return { props }
@@ -89,19 +120,18 @@ export async function generateMetadata({
   n,
   params,
   renderFailure,
-  requestMetadataFailure,
+  renderNotFound,
 }: Readonly<{
   n: number
   params: Readonly<{ slug: string }>
   renderFailure?: boolean
-  requestMetadataFailure?: boolean
+  renderNotFound?: boolean
 }>): Promise<Metadata> {
   await new Promise<void>(resolve => {
     setTimeout(resolve, 25)
   })
   if (params.slug === 'unavailable') responseAvailability.markResponseUnavailable()
-  if (requestMetadataFailure) await headers()
-  if (renderFailure) throw new Error('metadata render failed')
+  if (renderFailure || renderNotFound) throw new Error('metadata render failed')
   if (params.slug === 'metadata-cache') {
     const version = Math.floor(Math.random() * Number.MAX_SAFE_INTEGER)
     return { title: `Request data ${n} version ${version}` }
@@ -109,19 +139,37 @@ export async function generateMetadata({
   return { title: `Request data ${n}` }
 }
 
-export default function GetDataPropsPage({
+export default async function GetDataPropsPage({
   n,
+  slug,
+  caseKey,
+  pageCallCount,
   getDataCallCount,
   renderFailure,
   renderNotFound: renderNotFoundOnPage,
+  pageRequestDataFailure,
   unavailableRenderFailure,
 }: Readonly<{
   n: number
+  slug?: string
+  caseKey?: string
+  pageCallCount?: number
   getDataCallCount?: number
   renderFailure?: boolean
   renderNotFound?: boolean
+  pageRequestDataFailure?: boolean
   unavailableRenderFailure?: boolean
 }>) {
+  if (caseKey != null) {
+    pageCallsByCase.set(caseKey, (pageCallsByCase.get(caseKey) ?? 0) + 1)
+  }
+  if (slug != null) {
+    pageCallsBySlug.set(slug, (pageCallsBySlug.get(slug) ?? 0) + 1)
+  }
+  if (pageRequestDataFailure) {
+    await headers()
+    throw new Error('page render failed after reading request data')
+  }
   if (renderFailure) throw new Error('page render failed')
   if (renderNotFoundOnPage) notFound()
   if (unavailableRenderFailure) {
@@ -130,6 +178,7 @@ export default function GetDataPropsPage({
   return (
     <>
       <p data-testid="request-data-id">{n}</p>
+      {pageCallCount != null && <p data-testid="page-call-count">{pageCallCount}</p>}
       {getDataCallCount != null && <p data-testid="get-data-call-count">{getDataCallCount}</p>}
       <RefreshGetDataButton />
     </>

@@ -260,14 +260,41 @@ fn cached_response_request_data_allows_fallback(
 }
 
 fn cached_response_cache_control_allows_fallback(headers: &HeaderMap) -> bool {
-    headers.get_all(CACHE_CONTROL).iter().all(|value| {
-        value.to_str().is_ok_and(|cache_control| {
-            cache_control.split(',').all(|directive| {
-                let name = directive.split('=').next().unwrap_or_default().trim();
-                !name.eq_ignore_ascii_case("private") && !name.eq_ignore_ascii_case("no-store")
-            })
-        })
-    })
+    let mut values = headers.get_all(CACHE_CONTROL).iter();
+    let Some(value) = values.next() else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let Ok(cache_control) = value.to_str() else {
+        return false;
+    };
+
+    let mut is_public = false;
+    for directive in cache_control.split(',') {
+        let (name, value) = match directive.trim().split_once('=') {
+            Some((name, value)) => (name.trim(), Some(value.trim())),
+            None => (directive.trim(), None),
+        };
+        match name.to_ascii_lowercase().as_str() {
+            "public" if value.is_none() => is_public = true,
+            "private" | "no-store" | "no-cache" => return false,
+            "max-age" | "s-maxage" | "stale-while-revalidate" | "stale-if-error" => {
+                if value.and_then(|value| value.parse::<u64>().ok()).is_none() {
+                    return false;
+                }
+            }
+            "immutable" | "must-revalidate" | "proxy-revalidate" | "no-transform" => {
+                if value.is_some() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+
+    is_public
 }
 
 pub(super) async fn cached_response_after_render_failure(
@@ -1552,6 +1579,22 @@ mod tests {
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
 
         assert!(cached_response_cache_control_allows_fallback(&headers));
+    }
+
+    #[test]
+    fn cached_response_after_render_failure_rejects_missing_cache_control() {
+        assert!(!cached_response_cache_control_allows_fallback(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn cached_response_after_render_failure_rejects_unknown_cache_control() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=3600, unrecognized-policy"),
+        );
+
+        assert!(!cached_response_cache_control_allows_fallback(&headers));
     }
 
     #[test]
