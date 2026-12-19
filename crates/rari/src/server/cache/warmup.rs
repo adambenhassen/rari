@@ -560,6 +560,10 @@ fn create_warmup_context(route_match: &AppRouteMatch) -> LayoutRenderContext {
 #[cfg(test)]
 mod tests {
     use std::{
+        env,
+        error::Error,
+        fs,
+        io::Error as IoError,
         path::PathBuf,
         sync::{
             Arc,
@@ -585,7 +589,7 @@ mod tests {
     };
     use crate::{
         RscHtmlRenderer, RscRenderer,
-        rendering::layout::LayoutHtmlCache,
+        rendering::layout::{LayoutHtmlCache, component_dist_path},
         runtime::JsExecutionRuntime,
         server::{
             FallbackHtmlCache, ServerState,
@@ -750,9 +754,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_cache_control_skips_warmup_cache_writes() {
-        use std::{fs, sync::atomic::AtomicUsize};
-
+    async fn invalid_cache_control_skips_warmup_cache_writes() -> Result<(), Box<dyn Error>> {
         use crate::server::routing::app_router::{AppRouteEntry, AppRouteManifest, AppRouter};
 
         static NEXT_ROUTE_ID: AtomicUsize = AtomicUsize::new(0);
@@ -760,15 +762,12 @@ mod tests {
         let route_id = NEXT_ROUTE_ID.fetch_add(1, Ordering::Relaxed);
         let path = format!("/__warmup_invalid_cache_control_{route_id}");
         let route_file = format!("__warmup_invalid_cache_control_{route_id}/page.tsx");
-        let project_root = std::env::current_dir().expect("project root");
-        let page_module = crate::rendering::layout::component_dist_path(
-            &project_root.join("dist/server"),
-            &route_file,
-        );
-        let module_dir = page_module.parent().expect("page module directory");
-        fs::create_dir_all(module_dir).expect("create module directory");
-        fs::write(&page_module, "export default function Page() { return null }\n")
-            .expect("write page module");
+        let project_root = env::current_dir()?;
+        let page_module = component_dist_path(&project_root.join("dist/server"), &route_file);
+        let module_dir =
+            page_module.parent().ok_or_else(|| IoError::other("page module directory"))?;
+        fs::create_dir_all(module_dir)?;
+        fs::write(&page_module, "export default function Page() { return null }\n")?;
 
         let app_router = Arc::new(AppRouter::new(AppRouteManifest {
             routes: vec![AppRouteEntry {
@@ -801,11 +800,12 @@ mod tests {
 
         let warm_result = warm_route(&state, &app_router, &path).await;
 
-        fs::remove_file(page_module).expect("remove test page module");
+        fs::remove_file(page_module)?;
         assert!(warm_result.is_ok(), "invalid cache control should skip warmup caching");
         let cache_key = ResponseCache::generate_cache_key(&path, None);
         assert!(response_cache.get(&cache_key).await.is_none());
         assert!(!fast_cache.contains_key(&path));
+        Ok(())
     }
 
     #[tokio::test]

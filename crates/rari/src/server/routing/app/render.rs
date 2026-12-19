@@ -263,7 +263,7 @@ fn layout_cookie_header(context: &LayoutRenderContext) -> Option<&str> {
 }
 
 #[derive(Clone)]
-pub(crate) struct FallbackKeys {
+pub struct FallbackKeys {
     pub(crate) cache_key: String,
     pub(crate) fast_cache_key: Option<String>,
 }
@@ -1155,10 +1155,11 @@ pub async fn render_fallback_html(
 #[expect(clippy::expect_used)]
 mod tests {
     use std::{
-        fs, path, process,
-        time::{SystemTime, UNIX_EPOCH},
+        env, fs, path, process,
+        time::{Instant, SystemTime, UNIX_EPOCH},
     };
 
+    use axum::body::to_bytes;
     use rustc_hash::FxHashMap;
     use tokio::sync::Mutex;
 
@@ -1171,7 +1172,10 @@ mod tests {
             FallbackHtmlCache,
             cache::{
                 handler::{CacheHandlerRegistry, MemoryCacheHandler},
-                response::{CacheConfig, ResponseCache, StaticFastCache},
+                response::{
+                    CacheConfig, CacheMetadata, CachedResponse, RequestDataCheck, ResponseCache,
+                    StaticFastCache,
+                },
             },
             config::Mode,
         },
@@ -1185,7 +1189,7 @@ mod tests {
             AppRouteEntry, AppRouteManifest, AppRouter, LoadingEntry,
         };
 
-        let project_root = std::env::current_dir().expect("project root");
+        let project_root = env::current_dir().expect("project root");
         let route_path = "/__render_with_fallback_cache_test";
         let route_file = "__render_with_fallback_cache_test/page.tsx";
         let loading_file = "__render_with_fallback_cache_test/loading.tsx";
@@ -1240,18 +1244,17 @@ mod tests {
             .response_cache
             .set(
                 cache_key.clone(),
-                crate::server::cache::response::CachedResponse {
+                CachedResponse {
                     body: Bytes::from_static(b"<html>seeded public response</html>"),
                     headers,
-                    metadata: crate::server::cache::response::CacheMetadata {
-                        cached_at: std::time::Instant::now(),
+                    metadata: CacheMetadata {
+                        cached_at: Instant::now(),
                         ttl: 3600,
                         etag: None,
                         tags: Vec::new(),
                         has_page_data: true,
                         has_dynamic_metadata: false,
-                        request_data_check:
-                            crate::server::cache::response::RequestDataCheck::NotRequired,
+                        request_data_check: RequestDataCheck::NotRequired,
                     },
                     compressed_zstd: None,
                     compressed_br: None,
@@ -1261,7 +1264,7 @@ mod tests {
             .await;
 
         let request_context = Arc::new(RequestContext::new(route_path.to_string()));
-        let response = render_with_fallback(
+        let response = Box::pin(render_with_fallback(
             Arc::new(state),
             route_match,
             empty_layout_context(),
@@ -1272,15 +1275,13 @@ mod tests {
                 client_etag: None,
             },
             None,
-        )
+        ))
         .await
         .expect("cached response after streaming render failure");
 
         let status = response.status();
         let cache_status = response.headers().get("x-cache").cloned();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("read response body");
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read response body");
         fs::remove_file(page_module).expect("remove failing page module");
         fs::remove_file(loading_module).expect("remove loading module");
 
