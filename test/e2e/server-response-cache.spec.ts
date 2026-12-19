@@ -167,7 +167,7 @@ test('Fast hits without getData do not wait for dynamic metadata', async ({ requ
         RARI_ORIGIN: origin,
         RARI_JS_POOL_SIZE: '1',
         RARI_TEST_AVAILABILITY_BACKEND: `http://127.0.0.1:${backendPort}`,
-        RUST_LOG: 'info,rari::server::routing=debug',
+        RUST_LOG: 'info',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     },
@@ -301,7 +301,7 @@ test('Fast hits without getData do not wait for dynamic metadata', async ({ requ
     expect(await aliceMetadataHit.text()).toMatch(/<title[^>]*>Session alice<\/title>/)
 
     const metadataFallbackSlug = `fallback-${Date.now()}-${Math.random()}`
-    const metadataFallbackUrl = `${origin}/cache-metadata-session/${metadataFallbackSlug}`
+    const metadataFallbackUrl = `${origin}/cache-metadata-fallback/${metadataFallbackSlug}`
     const initialMetadataFallback = await request.get(metadataFallbackUrl)
     expect(initialMetadataFallback.status()).toBe(200)
     expect(initialMetadataFallback.headers()['x-cache']).toBe('MISS')
@@ -313,22 +313,10 @@ test('Fast hits without getData do not wait for dynamic metadata', async ({ requ
     )
 
     const failedMetadataFallback = await request.get(metadataFallbackUrl, {
-      headers: { 'X-Read-Metadata': 'true', 'X-Session': 'alice' },
+      headers: { 'X-Session': 'alice' },
     })
     expect(failedMetadataFallback.status()).toBe(200)
-    const fallbackDiagnostics = logs
-      .split('\n')
-      .filter(line =>
-        /render-failure|serving cached|falling back|Prebuilt response|Cached response|Failed to render|rendering failed|Request-specific/i.test(
-          line,
-        ),
-      )
-      .slice(-30)
-      .join('\n')
-    expect(
-      failedMetadataFallback.headers()['x-cache'],
-      `server logs:\n${fallbackDiagnostics}\n${[...failedMetadataFallback.headersArray()].map(h => `${h.name}: ${h.value}`).join('\n')}`,
-    ).not.toBe('HIT')
+    expect(failedMetadataFallback.headers()['x-cache']).not.toBe('HIT')
 
     hold = true
     const blockingStatic = request.get(`${origin}/cache-availability-metadata/block-static`, {
