@@ -2210,10 +2210,8 @@ mod tests {
             .map_err(|_| "read cached response body")?;
         assert_eq!(body, Bytes::from_static(b"cached from fast tier"));
 
+        // component_dist_path uses shared dist/server, so only remove this test's file.
         fs::remove_file(&page_module).await.map_err(|_| "remove test page module")?;
-        fs::remove_dir_all(page_module_parent)
-            .await
-            .map_err(|_| "remove test page module directory")?;
         Ok(())
     }
 
@@ -2383,10 +2381,8 @@ mod tests {
             .map_err(|_| "read cached response body")?;
         assert_eq!(body, Bytes::from_static(b"cached from fast tier"));
 
+        // component_dist_path uses shared dist/server, so only remove this test's file.
         fs::remove_file(&page_module).await.map_err(|_| "remove test page module")?;
-        fs::remove_dir_all(page_module_parent)
-            .await
-            .map_err(|_| "remove test page module directory")?;
         Ok(())
     }
 
@@ -2530,10 +2526,8 @@ mod tests {
             .map_err(|_| "read cached response body")?;
         assert_eq!(body, Bytes::from_static(b"seeded public response"));
 
+        // component_dist_path uses shared dist/server, so only remove this test's file.
         fs::remove_file(&page_module).await.map_err(|_| "remove test page module")?;
-        fs::remove_dir_all(page_module_parent)
-            .await
-            .map_err(|_| "remove test page module directory")?;
         Ok(())
     }
 
