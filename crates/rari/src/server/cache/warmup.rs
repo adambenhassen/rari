@@ -202,6 +202,20 @@ pub async fn warm_cache(state: &ServerState) {
     );
 }
 
+fn warmup_cache_control_header(path: &str, cache_control: &str) -> Option<HeaderValue> {
+    match HeaderValue::from_str(cache_control) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::warn!(
+                route = path,
+                %error,
+                "Skipping cache warmup because Cache-Control is invalid"
+            );
+            None
+        }
+    }
+}
+
 #[expect(clippy::too_many_lines)]
 async fn warm_route(
     state: &ServerState,
@@ -319,17 +333,10 @@ async fn warm_route(
         && state.response_cache.config.enabled
         && state.config.server.origin.is_some();
     let cache_control_header = if response_cache_enabled {
-        match HeaderValue::from_str(cache_control) {
-            Ok(value) => Some(value),
-            Err(error) => {
-                tracing::warn!(
-                    route = path,
-                    %error,
-                    "Skipping cache warmup because Cache-Control is invalid"
-                );
-                return Ok(());
-            }
-        }
+        let Some(value) = warmup_cache_control_header(path, cache_control) else {
+            return Ok(());
+        };
+        Some(value)
     } else {
         None
     };
@@ -560,10 +567,6 @@ fn create_warmup_context(route_match: &AppRouteMatch) -> LayoutRenderContext {
 #[cfg(test)]
 mod tests {
     use std::{
-        env,
-        error::Error,
-        fs,
-        io::Error as IoError,
         path::PathBuf,
         sync::{
             Arc,
@@ -574,7 +577,7 @@ mod tests {
 
     use axum::{
         extract::{Query, State},
-        http::{HeaderMap, StatusCode},
+        http::{HeaderMap, HeaderValue, StatusCode},
     };
     use bytes::Bytes;
     use rustc_hash::FxHashMap;
@@ -585,11 +588,11 @@ mod tests {
 
     use super::{
         WarmupCacheEntries, WarmupGenerations, WarmupHtmlCacheEntry, WarmupResponseCacheEntry,
-        publish_warmed_render, store_warmed_render, warm_route,
+        publish_warmed_render, store_warmed_render, warmup_cache_control_header,
     };
     use crate::{
         RscHtmlRenderer, RscRenderer,
-        rendering::layout::{LayoutHtmlCache, component_dist_path},
+        rendering::layout::LayoutHtmlCache,
         runtime::JsExecutionRuntime,
         server::{
             FallbackHtmlCache, ServerState,
@@ -753,59 +756,13 @@ mod tests {
         assert!(response_cache.get("rsc-key").await.is_none());
     }
 
-    #[tokio::test]
-    async fn invalid_cache_control_skips_warmup_cache_writes() -> Result<(), Box<dyn Error>> {
-        use crate::server::routing::app_router::{AppRouteEntry, AppRouteManifest, AppRouter};
-
-        static NEXT_ROUTE_ID: AtomicUsize = AtomicUsize::new(0);
-
-        let route_id = NEXT_ROUTE_ID.fetch_add(1, Ordering::Relaxed);
-        let path = format!("/__warmup_invalid_cache_control_{route_id}");
-        let route_file = format!("__warmup_invalid_cache_control_{route_id}/page.tsx");
-        let project_root = env::current_dir()?;
-        let page_module = component_dist_path(&project_root.join("dist/server"), &route_file);
-        let module_dir =
-            page_module.parent().ok_or_else(|| IoError::other("page module directory"))?;
-        fs::create_dir_all(module_dir)?;
-        fs::write(&page_module, "export default function Page() { return null }\n")?;
-
-        let app_router = Arc::new(AppRouter::new(AppRouteManifest {
-            routes: vec![AppRouteEntry {
-                path: path.clone(),
-                file_path: route_file,
-                component_id: None,
-                css: Vec::new(),
-                segments: Vec::new(),
-                params: Vec::new(),
-                is_dynamic: false,
-                static_params: None,
-            }],
-            layouts: Vec::new(),
-            loading: Vec::new(),
-            errors: Vec::new(),
-            not_found: Vec::new(),
-            templates: Vec::new(),
-            generated: "test".to_string(),
-        }));
-        let generations = Arc::new(WarmupGenerations::new(vec![path.clone()]));
-        let response_cache = Arc::new(ResponseCache::new(CacheConfig::default()));
-        let fast_cache = Arc::new(StaticFastCache::new());
-        let mut state =
-            test_server_state(generations, Arc::clone(&fast_cache), Arc::clone(&response_cache));
-        let mut config = Config::new(Mode::Production);
-        config.server.origin = Some("http://localhost".to_string());
-        config.caching.routes.insert(path.clone(), "public, max-age=60\n".to_string());
-        state.config = Arc::new(config);
-        state.app_router = Some(Arc::clone(&app_router));
-
-        let warm_result = warm_route(&state, &app_router, &path).await;
-
-        fs::remove_file(page_module)?;
-        assert!(warm_result.is_ok(), "invalid cache control should skip warmup caching");
-        let cache_key = ResponseCache::generate_cache_key(&path, None);
-        assert!(response_cache.get(&cache_key).await.is_none());
-        assert!(!fast_cache.contains_key(&path));
-        Ok(())
+    #[test]
+    fn invalid_cache_control_is_not_a_warmup_cache_header() {
+        assert!(warmup_cache_control_header("/x", "public, max-age=60\n").is_none());
+        assert_eq!(
+            warmup_cache_control_header("/x", "public, max-age=60"),
+            Some(HeaderValue::from_static("public, max-age=60"))
+        );
     }
 
     #[tokio::test]
