@@ -291,7 +291,7 @@ fn cached_request_data_allows_fallback(
 
 fn cache_control_allows_fallback(cache_control: &str) -> bool {
     let mut is_public = false;
-    let mut has_shared_freshness = false;
+    let mut has_freshness = false;
     for directive in cache_control.split(',') {
         let (name, value) = match directive.trim().split_once('=') {
             Some((name, value)) => (name.trim(), Some(value.trim())),
@@ -303,8 +303,10 @@ fn cache_control_allows_fallback(cache_control: &str) -> bool {
                 let Some(seconds) = value.and_then(|value| value.parse::<u64>().ok()) else {
                     return false;
                 };
-                if name.eq_ignore_ascii_case("s-maxage") && seconds > 0 {
-                    has_shared_freshness = true;
+                if (name.eq_ignore_ascii_case("max-age") || name.eq_ignore_ascii_case("s-maxage"))
+                    && seconds > 0
+                {
+                    has_freshness = true;
                 }
             }
             "immutable" | "must-revalidate" | "proxy-revalidate" | "no-transform" => {
@@ -316,7 +318,7 @@ fn cache_control_allows_fallback(cache_control: &str) -> bool {
         }
     }
 
-    is_public || has_shared_freshness
+    is_public || has_freshness
 }
 
 fn cached_response_cache_control_allows_fallback(headers: &HeaderMap) -> bool {
@@ -1897,6 +1899,14 @@ mod tests {
             response::RouteCachePolicy::from_cache_control("max-age=0, s-maxage=3600", "/x").ttl,
             3600
         );
+    }
+
+    #[test]
+    fn cached_response_cache_control_allows_positive_max_age_without_public() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=3600"));
+
+        assert!(cached_response_cache_control_allows_fallback(&headers));
     }
 
     #[test]

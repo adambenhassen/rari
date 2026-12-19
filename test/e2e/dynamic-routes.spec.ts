@@ -252,11 +252,11 @@ test.describe('Dynamic Routes', () => {
         expect(secondBody).toBe(firstBody)
       })
 
-      test('serves the cached response after a metadata validation miss and render failure', async ({
+      test('getData props render failure serves a max-age-only cached response', async ({
         request,
       }) => {
         const cacheCase = `render-second-call-${Date.now()}-${Math.random()}`
-        const url = `/get-data-props/article?getDataFailure=render-second-call&case=${cacheCase}`
+        const url = `/get-data-props/max-age-only?getDataFailure=render-second-call&case=${cacheCase}`
         const firstResponse = await request.get(url)
         const firstBody = await firstResponse.text()
         const secondResponse = await request.get(url)
@@ -264,19 +264,20 @@ test.describe('Dynamic Routes', () => {
 
         expect(firstResponse.status()).toBe(200)
         expect(firstResponse.headers()['x-cache']).toBe('MISS')
+        expect(firstResponse.headers()['cache-control']).toBe('max-age=3600')
         expect(/data-testid="request-data-id">\d+</.test(firstBody)).toBe(true)
         expect(secondResponse.status()).toBe(200)
         expect(secondResponse.headers()['x-cache']).toBe('HIT')
         expect(secondBody).toBe(firstBody)
 
         const callCountResponse = await request.get(
-          `/get-data-props/article?getDataFailure=read-render-call-count&case=${cacheCase}`,
+          `/get-data-props/max-age-only?getDataFailure=read-render-call-count&case=${cacheCase}`,
         )
         expect(callCountResponse.status()).toBe(200)
         expect(await callCountResponse.text()).toContain('data-testid="request-data-id">2</p>')
 
         const pageCallCountResponse = await request.get(
-          `/get-data-props/article?getDataFailure=read-page-call-count&case=${cacheCase}`,
+          `/get-data-props/max-age-only?getDataFailure=read-page-call-count&case=${cacheCase}`,
         )
         expect(pageCallCountResponse.status()).toBe(200)
         expect(await pageCallCountResponse.text()).toContain('data-testid="page-call-count">2</p>')
