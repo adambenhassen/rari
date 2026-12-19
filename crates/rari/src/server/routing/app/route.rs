@@ -1814,7 +1814,8 @@ mod tests {
                 candidate: candidate_bytes.clone(),
                 replacement: serde_json::to_vec(&replacement)?,
             });
-            let cache_handler: Arc<dyn CacheHandler> = handler.clone();
+            let cache_handler: Arc<dyn CacheHandler> =
+                Arc::<ReplaceOnSecondReadHandler>::clone(&handler);
             let response_cache =
                 ResponseCache::new_with_handler(CacheConfig::default(), cache_handler);
             let static_fast_cache = StaticFastCache::new();
