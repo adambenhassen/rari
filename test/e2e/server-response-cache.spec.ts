@@ -167,7 +167,7 @@ test('Fast hits without getData do not wait for dynamic metadata', async ({ requ
         RARI_ORIGIN: origin,
         RARI_JS_POOL_SIZE: '1',
         RARI_TEST_AVAILABILITY_BACKEND: `http://127.0.0.1:${backendPort}`,
-        RUST_LOG: 'info',
+        RUST_LOG: 'info,rari::server::routing=debug',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     },
@@ -316,7 +316,19 @@ test('Fast hits without getData do not wait for dynamic metadata', async ({ requ
       headers: { 'X-Read-Metadata': 'true', 'X-Session': 'alice' },
     })
     expect(failedMetadataFallback.status()).toBe(200)
-    expect(failedMetadataFallback.headers()['x-cache']).not.toBe('HIT')
+    const fallbackDiagnostics = logs
+      .split('\n')
+      .filter(line =>
+        /render-failure|serving cached|falling back|Prebuilt response|Cached response|Failed to render|rendering failed|Request-specific/i.test(
+          line,
+        ),
+      )
+      .slice(-30)
+      .join('\n')
+    expect(
+      failedMetadataFallback.headers()['x-cache'],
+      `server logs:\n${fallbackDiagnostics}\n${[...failedMetadataFallback.headersArray()].map(h => `${h.name}: ${h.value}`).join('\n')}`,
+    ).not.toBe('HIT')
 
     hold = true
     const blockingStatic = request.get(`${origin}/cache-availability-metadata/block-static`, {
