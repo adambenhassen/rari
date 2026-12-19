@@ -263,12 +263,16 @@ fn layout_cookie_header(context: &LayoutRenderContext) -> Option<&str> {
 }
 
 #[derive(Clone)]
+pub(crate) struct FallbackKeys {
+    pub(crate) cache_key: String,
+    pub(crate) fast_cache_key: Option<String>,
+}
+
+#[derive(Clone)]
 pub struct RenderOptions<'a> {
     pub(crate) accept_encoding: Option<&'a str>,
     pub(crate) request_context: Arc<RequestContext>,
-    /// `None` disables stale-response fallback during cache warmup.
-    pub(crate) fallback_cache_key: Option<String>,
-    pub(crate) fallback_fast_cache_key: Option<String>,
+    pub(crate) fallback: Option<FallbackKeys>,
     pub(crate) client_etag: Option<&'a str>,
 }
 
@@ -749,13 +753,7 @@ pub async fn render_synchronous(
     mut context: LayoutRenderContext,
     options: RenderOptions<'_>,
 ) -> Result<Response, StatusCode> {
-    let RenderOptions {
-        accept_encoding,
-        request_context,
-        fallback_cache_key,
-        fallback_fast_cache_key,
-        client_etag,
-    } = options;
+    let RenderOptions { accept_encoding, request_context, fallback, client_etag } = options;
     let layout_renderer = LayoutRenderer::with_shared_cache(
         Arc::clone(&state.renderer),
         Arc::clone(&state.layout_html_cache),
@@ -809,25 +807,25 @@ pub async fn render_synchronous(
             } else {
                 if route_match.not_found.is_none()
                     && !is_rari_page_not_found(&e)
-                    && let Some(cache_key) = fallback_cache_key.as_deref()
+                    && let Some(fallback) = fallback.as_ref()
                     && let Some(cached) = super::route::cached_response_after_render_failure(
                         &state.response_cache,
                         &state.static_fast_cache,
-                        cache_key,
-                        fallback_fast_cache_key.as_deref(),
+                        &fallback.cache_key,
+                        fallback.fast_cache_key.as_deref(),
                         &request_context,
                     )
                     .await
                 {
                     tracing::warn!(
-                        cache_key = %cache_key,
+                        cache_key = %fallback.cache_key,
                         route = %route_match.route.path,
                         error = %e,
                         "Failed to render route; serving cached HTML"
                     );
                     return Ok(super::route::cached_html_response(
                         &state,
-                        cache_key,
+                        &fallback.cache_key,
                         cached,
                         accept_encoding,
                         client_etag,
@@ -943,13 +941,7 @@ pub async fn render_streaming_with_layout(
     options: RenderOptions<'_>,
     metadata_rx: Option<oneshot::Receiver<Option<PageMetadata>>>,
 ) -> Result<Response, StatusCode> {
-    let RenderOptions {
-        accept_encoding,
-        request_context,
-        fallback_cache_key,
-        fallback_fast_cache_key,
-        client_etag,
-    } = options;
+    let RenderOptions { accept_encoding, request_context, fallback, client_etag } = options;
     let layout_count = route_match.layouts.len();
     let is_not_found = route_match.not_found.is_some();
 
@@ -1001,13 +993,7 @@ pub async fn render_streaming_with_layout(
                 state,
                 route_match,
                 context,
-                RenderOptions {
-                    accept_encoding,
-                    request_context,
-                    fallback_cache_key,
-                    fallback_fast_cache_key,
-                    client_etag,
-                },
+                RenderOptions { accept_encoding, request_context, fallback, client_etag },
             )
             .await;
         }
@@ -1190,6 +1176,118 @@ mod tests {
             config::Mode,
         },
     };
+
+    #[tokio::test]
+    async fn render_with_fallback_uses_seeded_response_after_streaming_failure() {
+        use axum::http::{HeaderMap, HeaderValue, header::CACHE_CONTROL};
+
+        use crate::server::routing::app_router::{
+            AppRouteEntry, AppRouteManifest, AppRouter, LoadingEntry,
+        };
+
+        let project_root = std::env::current_dir().expect("project root");
+        let route_path = "/__render_with_fallback_cache_test";
+        let route_file = "__render_with_fallback_cache_test/page.tsx";
+        let loading_file = "__render_with_fallback_cache_test/loading.tsx";
+        let server_dir = project_root.join("dist/server");
+        let page_module = component_dist_path(&server_dir, route_file);
+        let loading_module = component_dist_path(&server_dir, loading_file);
+        let module_dir = page_module.parent().expect("page module directory");
+        fs::create_dir_all(module_dir).expect("create module directory");
+        fs::write(
+            &page_module,
+            "export default function Page() { throw new Error('stream render failed') }\n",
+        )
+        .expect("write failing page module");
+        fs::write(&loading_module, "export default function Loading() { return null }\n")
+            .expect("write loading module");
+
+        let app_router = Arc::new(AppRouter::new(AppRouteManifest {
+            routes: vec![AppRouteEntry {
+                path: route_path.to_string(),
+                file_path: route_file.to_string(),
+                component_id: None,
+                css: Vec::new(),
+                segments: Vec::new(),
+                params: Vec::new(),
+                is_dynamic: false,
+                static_params: None,
+            }],
+            layouts: Vec::new(),
+            loading: vec![LoadingEntry {
+                path: route_path.to_string(),
+                file_path: loading_file.to_string(),
+                component_id: None,
+                css: Vec::new(),
+                additional_paths: None,
+            }],
+            errors: Vec::new(),
+            not_found: Vec::new(),
+            templates: Vec::new(),
+            generated: "test".to_string(),
+        }));
+        let route_match = app_router.match_route(route_path).expect("match test route");
+
+        let public_dir = project_root.join("dist/client");
+        let html_cache = FallbackHtmlCache::default();
+        let mut state = production_state_with_html_cache(html_cache, public_dir);
+        state.app_router = Some(app_router);
+
+        let cache_key = "response:render-with-fallback-test".to_string();
+        let mut headers = HeaderMap::new();
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
+        state
+            .response_cache
+            .set(
+                cache_key.clone(),
+                crate::server::cache::response::CachedResponse {
+                    body: Bytes::from_static(b"<html>seeded public response</html>"),
+                    headers,
+                    metadata: crate::server::cache::response::CacheMetadata {
+                        cached_at: std::time::Instant::now(),
+                        ttl: 3600,
+                        etag: None,
+                        tags: Vec::new(),
+                        has_page_data: true,
+                        has_dynamic_metadata: false,
+                        request_data_check:
+                            crate::server::cache::response::RequestDataCheck::NotRequired,
+                    },
+                    compressed_zstd: None,
+                    compressed_br: None,
+                    compressed_gzip: None,
+                },
+            )
+            .await;
+
+        let request_context = Arc::new(RequestContext::new(route_path.to_string()));
+        let response = render_with_fallback(
+            Arc::new(state),
+            route_match,
+            empty_layout_context(),
+            RenderOptions {
+                accept_encoding: None,
+                request_context,
+                fallback: Some(FallbackKeys { cache_key, fast_cache_key: None }),
+                client_etag: None,
+            },
+            None,
+        )
+        .await
+        .expect("cached response after streaming render failure");
+
+        let status = response.status();
+        let cache_status = response.headers().get("x-cache").cloned();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read response body");
+        fs::remove_file(page_module).expect("remove failing page module");
+        fs::remove_file(loading_module).expect("remove loading module");
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cache_status.as_ref().and_then(|value| value.to_str().ok()), Some("HIT"));
+        assert_eq!(body, Bytes::from_static(b"<html>seeded public response</html>"));
+    }
 
     #[test]
     fn test_og_base_url_prefers_configured_origin() {

@@ -22,7 +22,7 @@ use super::{
         should_store_response_cache, static_html_vary_header,
     },
     render::{
-        RenderOptions, collect_page_metadata, mark_route_not_found_if_signaled,
+        FallbackKeys, RenderOptions, collect_page_metadata, mark_route_not_found_if_signaled,
         render_fallback_html, render_rsc_navigation_streaming, render_with_fallback,
         resolve_not_found_entry, should_use_streaming, wrap_html_with_metadata,
     },
@@ -101,12 +101,40 @@ enum CurrentMetadata<'a> {
 }
 
 #[derive(Clone, Copy)]
+enum MetadataOutageState {
+    Available,
+    UnavailableWithoutPageData,
+    UnavailableWithPageData,
+}
+
+impl MetadataOutageState {
+    fn new(unavailable: bool, page_data_props_present: bool) -> Self {
+        match (unavailable, page_data_props_present) {
+            (false, _) => Self::Available,
+            (true, false) => Self::UnavailableWithoutPageData,
+            (true, true) => Self::UnavailableWithPageData,
+        }
+    }
+
+    fn is_unavailable(self) -> bool {
+        !matches!(self, Self::Available)
+    }
+
+    fn allows_request_data_exception(self) -> bool {
+        matches!(self, Self::UnavailableWithPageData)
+    }
+
+    fn allows_cache_hit(self) -> bool {
+        !matches!(self, Self::UnavailableWithoutPageData)
+    }
+}
+
+#[derive(Clone, Copy)]
 struct MetadataCacheHitInput<'a> {
     cached_metadata: CachedMetadataState<'a>,
     current_metadata: CurrentMetadata<'a>,
     metadata_uses_request_data: bool,
-    unavailable: bool,
-    page_data_props_present: bool,
+    outage: MetadataOutageState,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,7 +147,7 @@ enum MetadataCacheHitDecision {
 fn metadata_cache_hit_decision(input: MetadataCacheHitInput<'_>) -> MetadataCacheHitDecision {
     if input.metadata_uses_request_data
         && input.cached_metadata.request_data_check == &response::RequestDataCheck::NotRequired
-        && !(input.unavailable && input.page_data_props_present)
+        && !input.outage.allows_request_data_exception()
     {
         return MetadataCacheHitDecision::Miss;
     }
@@ -129,7 +157,8 @@ fn metadata_cache_hit_decision(input: MetadataCacheHitInput<'_>) -> MetadataCach
     ) {
         return MetadataCacheHitDecision::Allow;
     }
-    if matches!(input.current_metadata, CurrentMetadata::Missing) && !input.unavailable {
+    if matches!(input.current_metadata, CurrentMetadata::Missing) && !input.outage.is_unavailable()
+    {
         return MetadataCacheHitDecision::Miss;
     }
     match (input.cached_metadata.request_data_check, input.current_metadata) {
@@ -145,10 +174,10 @@ fn metadata_cache_hit_decision(input: MetadataCacheHitInput<'_>) -> MetadataCach
             return MetadataCacheHitDecision::Miss;
         }
     }
-    if input.unavailable && !input.page_data_props_present {
-        MetadataCacheHitDecision::Miss
-    } else {
+    if input.outage.allows_cache_hit() {
         MetadataCacheHitDecision::Allow
+    } else {
+        MetadataCacheHitDecision::Miss
     }
 }
 
@@ -197,8 +226,10 @@ async fn metadata_allows_cache_hit(
         cached_metadata,
         current_metadata,
         metadata_uses_request_data: request_context.metadata_uses_request_data(),
-        unavailable: request_context.response_unavailable_after().is_some(),
-        page_data_props_present: context.page_data_props.is_some(),
+        outage: MetadataOutageState::new(
+            request_context.response_unavailable_after().is_some(),
+            context.page_data_props.is_some(),
+        ),
     }) {
         MetadataCacheHitDecision::Allow => true,
         MetadataCacheHitDecision::Miss => false,
@@ -306,31 +337,83 @@ fn cached_response_cache_control_allows_fallback(headers: &HeaderMap) -> bool {
 fn cached_response_allows_fallback(
     cached: &response::CachedResponse,
     request_context: &RequestContext,
+    cache_key: &str,
 ) -> bool {
-    cached_response_cache_control_allows_fallback(&cached.headers)
-        && cached_request_data_allows_fallback(
-            &cached.metadata.request_data_check,
-            request_context.metadata_uses_request_data(),
-        )
+    if !cached_response_cache_control_allows_fallback(&cached.headers) {
+        tracing::debug!(
+            cache_key,
+            gate = "cache_control",
+            "Cached response refused for render-failure fallback"
+        );
+        return false;
+    }
+    if !cached_request_data_allows_fallback(
+        &cached.metadata.request_data_check,
+        request_context.metadata_uses_request_data(),
+    ) {
+        tracing::debug!(
+            cache_key,
+            gate = "request_data",
+            "Cached response refused for render-failure fallback"
+        );
+        return false;
+    }
+    true
 }
 
 fn prebuilt_response_allows_fallback(
     cached: &response::PrebuiltResponse,
     request_context: &RequestContext,
+    cache_key: &str,
 ) -> bool {
-    !cached.is_not_found
-        && cache_control_allows_fallback(&cached.cache_control)
-        && cached_request_data_allows_fallback(
-            &cached.request_data_check,
-            request_context.metadata_uses_request_data(),
-        )
+    if cached.is_not_found {
+        tracing::debug!(
+            cache_key,
+            gate = "not_found",
+            "Prebuilt response refused for render-failure fallback"
+        );
+        return false;
+    }
+    if !cache_control_allows_fallback(&cached.cache_control) {
+        tracing::debug!(
+            cache_key,
+            gate = "cache_control",
+            "Prebuilt response refused for render-failure fallback"
+        );
+        return false;
+    }
+    if !cached_request_data_allows_fallback(
+        &cached.request_data_check,
+        request_context.metadata_uses_request_data(),
+    ) {
+        tracing::debug!(
+            cache_key,
+            gate = "request_data",
+            "Prebuilt response refused for render-failure fallback"
+        );
+        return false;
+    }
+    true
 }
 
 fn cached_response_from_prebuilt(
     cached: &response::PrebuiltResponse,
+    cache_key: &str,
 ) -> Option<response::CachedResponse> {
-    let cache_control = HeaderValue::from_str(&cached.cache_control).ok()?;
-    let vary = HeaderValue::from_str(&static_html_vary_header(None)).ok()?;
+    let cache_control = match HeaderValue::from_str(&cached.cache_control) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(cache_key, %error, "Invalid Cache-Control in prebuilt response; skipping render-failure fallback");
+            return None;
+        }
+    };
+    let vary = match HeaderValue::from_str(&static_html_vary_header(None)) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(cache_key, %error, "Invalid Vary header for prebuilt response; skipping render-failure fallback");
+            return None;
+        }
+    };
     let mut headers = HeaderMap::new();
     headers.insert(CACHE_CONTROL, cache_control);
     headers.insert("vary", vary);
@@ -359,13 +442,27 @@ async fn validated_response_after_render_failure(
     cache_key: &str,
     request_context: &RequestContext,
 ) -> Option<response::CachedResponse> {
-    let candidate = response_cache.candidate(cache_key).await?;
-    if !cached_response_allows_fallback(&candidate.response, request_context) {
+    let Some(candidate) = response_cache.candidate(cache_key).await else {
+        tracing::debug!(
+            cache_key,
+            gate = "response_cache_miss",
+            "No cached response for render-failure fallback"
+        );
+        return None;
+    };
+    if !cached_response_allows_fallback(&candidate.response, request_context, cache_key) {
         return None;
     }
 
-    let cached = response_cache.validate_candidate(cache_key, candidate).await?;
-    cached_response_allows_fallback(&cached, request_context).then_some(cached)
+    let Some(cached) = response_cache.validate_candidate(cache_key, candidate).await else {
+        tracing::debug!(
+            cache_key,
+            gate = "response_cache_candidate",
+            "Cached response changed before render-failure fallback"
+        );
+        return None;
+    };
+    cached_response_allows_fallback(&cached, request_context, cache_key).then_some(cached)
 }
 
 pub(super) async fn cached_response_after_render_failure(
@@ -377,9 +474,21 @@ pub(super) async fn cached_response_after_render_failure(
 ) -> Option<response::CachedResponse> {
     // The URL cache key is shared across requests. Reuse only public HTML when both
     // the current request and cached response are independent of request-scoped data.
-    if request_context.response_unavailable_after().is_some()
-        || !request_context.response_cache_reads_allowed()
-    {
+    if let Some(retry_after) = request_context.response_unavailable_after() {
+        tracing::debug!(
+            cache_key,
+            retry_after,
+            gate = "response_unavailable",
+            "Cached response refused for render-failure fallback"
+        );
+        return None;
+    }
+    if !request_context.response_cache_reads_allowed() {
+        tracing::debug!(
+            cache_key,
+            gate = "response_cache_reads",
+            "Cached response refused for render-failure fallback"
+        );
         return None;
     }
 
@@ -389,20 +498,47 @@ pub(super) async fn cached_response_after_render_failure(
         return Some(cached);
     }
 
-    let fast_cache_key = fast_cache_key?;
-    let candidate = static_fast_cache.get(fast_cache_key)?;
-    if !prebuilt_response_allows_fallback(&candidate, request_context) {
+    let Some(fast_cache_key) = fast_cache_key else {
+        tracing::debug!(
+            cache_key,
+            gate = "static_fast_cache_key",
+            "No static fast-cache key for render-failure fallback"
+        );
+        return None;
+    };
+    let Some(candidate) = static_fast_cache.get(fast_cache_key) else {
+        tracing::debug!(
+            cache_key,
+            gate = "static_fast_cache_miss",
+            "No prebuilt response for render-failure fallback"
+        );
+        return None;
+    };
+    if !prebuilt_response_allows_fallback(&candidate, request_context, cache_key) {
         return None;
     }
 
-    let current = static_fast_cache.get(fast_cache_key)?;
-    if !Arc::ptr_eq(&candidate, &current)
-        || !prebuilt_response_allows_fallback(&current, request_context)
-    {
+    let Some(current) = static_fast_cache.get(fast_cache_key) else {
+        tracing::debug!(
+            cache_key,
+            gate = "static_fast_cache_candidate",
+            "Prebuilt response changed before render-failure fallback"
+        );
+        return None;
+    };
+    if !Arc::ptr_eq(&candidate, &current) {
+        tracing::debug!(
+            cache_key,
+            gate = "static_fast_cache_candidate",
+            "Prebuilt response changed before render-failure fallback"
+        );
+        return None;
+    }
+    if !prebuilt_response_allows_fallback(&current, request_context, cache_key) {
         return None;
     }
 
-    cached_response_from_prebuilt(&current)
+    cached_response_from_prebuilt(&current, cache_key)
 }
 
 pub(super) async fn cached_html_response(
@@ -1094,8 +1230,10 @@ pub async fn handle_app_route(
                     metadata
                 });
 
-                let fallback_cache_key =
-                    (!warmup_publication_in_progress).then(|| cache_key.clone());
+                let fallback = (!warmup_publication_in_progress).then(|| FallbackKeys {
+                    cache_key: cache_key.clone(),
+                    fast_cache_key: deferred_fast_key.clone(),
+                });
                 let response_result = Box::pin(render_with_fallback(
                     Arc::new(state.clone()),
                     route_match.clone(),
@@ -1103,8 +1241,7 @@ pub async fn handle_app_route(
                     RenderOptions {
                         accept_encoding,
                         request_context: Arc::clone(&request_context),
-                        fallback_cache_key,
-                        fallback_fast_cache_key: deferred_fast_key.clone(),
+                        fallback,
                         client_etag,
                     },
                     Some(metadata_rx),
@@ -1597,9 +1734,9 @@ mod tests {
 
     use super::{
         CachedMetadataState, CurrentMetadata, MetadataCacheHitDecision, MetadataCacheHitInput,
-        RequestContext, cached_request_data_allows_fallback, cached_response_after_render_failure,
-        cached_response_cache_control_allows_fallback, can_skip_metadata_validation,
-        metadata_cache_hit_decision, response_cache_key,
+        MetadataOutageState, RequestContext, cached_request_data_allows_fallback,
+        cached_response_after_render_failure, cached_response_cache_control_allows_fallback,
+        can_skip_metadata_validation, metadata_cache_hit_decision, response_cache_key,
     };
     use crate::server::cache::{
         handler::{CacheError, CacheHandler, SetOutcome},
@@ -1697,21 +1834,21 @@ mod tests {
     }
 
     #[test]
-    fn cached_response_after_render_failure_allows_request_independent_metadata() {
+    fn cached_request_data_allows_request_independent_metadata() {
         let cached = cached_metadata(RequestDataCheck::NotRequired);
 
         assert!(cached_request_data_allows_fallback(&cached.request_data_check, false));
     }
 
     #[test]
-    fn cached_response_after_render_failure_rejects_current_request_metadata() {
+    fn cached_request_data_rejects_current_request_metadata() {
         let cached = cached_metadata(RequestDataCheck::NotRequired);
 
         assert!(!cached_request_data_allows_fallback(&cached.request_data_check, true));
     }
 
     #[test]
-    fn cached_response_after_render_failure_rejects_request_scoped_metadata() {
+    fn cached_request_data_rejects_request_scoped_metadata() {
         let cached = cached_metadata(RequestDataCheck::Validated(serde_json::json!({
             "title": "Alice"
         })));
@@ -1720,14 +1857,14 @@ mod tests {
     }
 
     #[test]
-    fn cached_response_after_render_failure_rejects_unvalidated_metadata() {
+    fn cached_request_data_rejects_unvalidated_metadata() {
         let cached = cached_metadata(RequestDataCheck::Unvalidated);
 
         assert!(!cached_request_data_allows_fallback(&cached.request_data_check, false));
     }
 
     #[test]
-    fn cached_response_after_render_failure_rejects_private_cache_control() {
+    fn cached_response_cache_control_rejects_private() {
         let mut headers = HeaderMap::new();
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
 
@@ -1735,7 +1872,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_response_after_render_failure_rejects_no_store_cache_control() {
+    fn cached_response_cache_control_rejects_no_store() {
         let mut headers = HeaderMap::new();
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("public, no-store"));
 
@@ -1743,7 +1880,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_response_after_render_failure_allows_public_cache_control() {
+    fn cached_response_cache_control_allows_public() {
         let mut headers = HeaderMap::new();
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
 
@@ -1751,7 +1888,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_response_after_render_failure_allows_shared_freshness_without_public() {
+    fn cached_response_cache_control_allows_shared_freshness_without_public() {
         let mut headers = HeaderMap::new();
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=0, s-maxage=3600"));
 
@@ -1763,7 +1900,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_response_after_render_failure_rejects_private_shared_freshness() {
+    fn cached_response_cache_control_rejects_private_shared_freshness() {
         let mut headers = HeaderMap::new();
         headers
             .insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=0, s-maxage=3600"));
@@ -1772,12 +1909,12 @@ mod tests {
     }
 
     #[test]
-    fn cached_response_after_render_failure_rejects_missing_cache_control() {
+    fn cached_response_cache_control_rejects_missing() {
         assert!(!cached_response_cache_control_allows_fallback(&HeaderMap::new()));
     }
 
     #[test]
-    fn cached_response_after_render_failure_rejects_unknown_cache_control() {
+    fn cached_response_cache_control_rejects_unknown() {
         let mut headers = HeaderMap::new();
         headers.insert(
             CACHE_CONTROL,
@@ -1849,8 +1986,7 @@ mod tests {
             },
             current_metadata: CurrentMetadata::Missing,
             metadata_uses_request_data: false,
-            unavailable: false,
-            page_data_props_present: false,
+            outage: MetadataOutageState::Available,
         };
         assert_eq!(metadata_cache_hit_decision(metadata_missing), MetadataCacheHitDecision::Miss);
         assert_eq!(
@@ -1863,8 +1999,7 @@ mod tests {
         );
         assert_eq!(
             metadata_cache_hit_decision(MetadataCacheHitInput {
-                unavailable: true,
-                page_data_props_present: true,
+                outage: MetadataOutageState::UnavailableWithPageData,
                 ..metadata_missing
             }),
             MetadataCacheHitDecision::Allow
@@ -1872,11 +2007,18 @@ mod tests {
         assert_eq!(
             metadata_cache_hit_decision(MetadataCacheHitInput {
                 metadata_uses_request_data: true,
-                unavailable: true,
-                page_data_props_present: true,
+                outage: MetadataOutageState::UnavailableWithPageData,
                 ..metadata_missing
             }),
             MetadataCacheHitDecision::Allow
+        );
+        assert_eq!(
+            metadata_cache_hit_decision(MetadataCacheHitInput {
+                current_metadata: CurrentMetadata::Present,
+                outage: MetadataOutageState::UnavailableWithoutPageData,
+                ..metadata_missing
+            }),
+            MetadataCacheHitDecision::Miss
         );
 
         let expected = serde_json::json!({"title": "Alice"});
@@ -1893,8 +2035,7 @@ mod tests {
                 },
                 current_metadata: CurrentMetadata::Serialized(&current),
                 metadata_uses_request_data: false,
-                unavailable: false,
-                page_data_props_present: false,
+                outage: MetadataOutageState::Available,
             }),
             MetadataCacheHitDecision::RequestDataMismatch
         );
@@ -1907,8 +2048,7 @@ mod tests {
                 },
                 current_metadata: CurrentMetadata::Missing,
                 metadata_uses_request_data: false,
-                unavailable: true,
-                page_data_props_present: true,
+                outage: MetadataOutageState::UnavailableWithPageData,
             }),
             MetadataCacheHitDecision::Miss
         );
@@ -2373,8 +2513,10 @@ mod tests {
             super::RenderOptions {
                 accept_encoding: None,
                 request_context,
-                fallback_cache_key: Some(response_key),
-                fallback_fast_cache_key: None,
+                fallback: Some(super::FallbackKeys {
+                    cache_key: response_key,
+                    fast_cache_key: None,
+                }),
                 client_etag: None,
             },
         )

@@ -315,20 +315,32 @@ async fn warm_route(
     let html_cache_key = response::ResponseCache::generate_cache_key(path, None);
     let cache_control = state.config.get_cache_control_for_route(path);
     let cache_policy = response::RouteCachePolicy::from_cache_control(cache_control, path);
-    let for_response_cache = cache_policy.enabled
+    let response_cache_enabled = cache_policy.enabled
         && state.response_cache.config.enabled
         && state.config.server.origin.is_some();
+    let cache_control_header = if response_cache_enabled {
+        match HeaderValue::from_str(cache_control) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                tracing::warn!(
+                    route = path,
+                    %error,
+                    "Skipping cache warmup because Cache-Control is invalid"
+                );
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
 
     let html = wrap_html_with_metadata(html, state);
     let etag = response::ResponseCache::generate_etag(html.as_bytes());
 
-    let html_cache_entry = if for_response_cache {
+    let html_cache_entry = if let Some(cache_control_header) = cache_control_header {
         let merged_tags = super::merge_page_cache_tags(state, cache_policy.tags.clone()).await;
         let body_bytes = bytes::Bytes::from(html);
 
-        let cache_control_header = HeaderValue::from_str(cache_control).map_err(|error| {
-            RariError::internal(format!("Invalid Cache-Control for warmed route '{path}': {error}"))
-        })?;
         let mut cache_headers = HeaderMap::new();
         cache_headers.insert(CACHE_CONTROL, cache_control_header);
         insert_response_cache_vary_header(&mut cache_headers, None, true);
@@ -378,6 +390,7 @@ async fn warm_route(
     } else {
         None
     };
+    let for_response_cache = html_cache_entry.is_some();
 
     let rsc_result = layout_renderer
         .render_route(&route_match, &context, Some(Arc::clone(&request_context)))
@@ -568,7 +581,7 @@ mod tests {
 
     use super::{
         WarmupCacheEntries, WarmupGenerations, WarmupHtmlCacheEntry, WarmupResponseCacheEntry,
-        publish_warmed_render, store_warmed_render,
+        publish_warmed_render, store_warmed_render, warm_route,
     };
     use crate::{
         RscHtmlRenderer, RscRenderer,
@@ -734,6 +747,65 @@ mod tests {
         assert!(!static_fast_cache.contains_key("/maintenance"));
         assert!(response_cache.get("html-key").await.is_none());
         assert!(response_cache.get("rsc-key").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn invalid_cache_control_skips_warmup_cache_writes() {
+        use std::{fs, sync::atomic::AtomicUsize};
+
+        use crate::server::routing::app_router::{AppRouteEntry, AppRouteManifest, AppRouter};
+
+        static NEXT_ROUTE_ID: AtomicUsize = AtomicUsize::new(0);
+
+        let route_id = NEXT_ROUTE_ID.fetch_add(1, Ordering::Relaxed);
+        let path = format!("/__warmup_invalid_cache_control_{route_id}");
+        let route_file = format!("__warmup_invalid_cache_control_{route_id}/page.tsx");
+        let project_root = std::env::current_dir().expect("project root");
+        let page_module = crate::rendering::layout::component_dist_path(
+            &project_root.join("dist/server"),
+            &route_file,
+        );
+        let module_dir = page_module.parent().expect("page module directory");
+        fs::create_dir_all(module_dir).expect("create module directory");
+        fs::write(&page_module, "export default function Page() { return null }\n")
+            .expect("write page module");
+
+        let app_router = Arc::new(AppRouter::new(AppRouteManifest {
+            routes: vec![AppRouteEntry {
+                path: path.clone(),
+                file_path: route_file,
+                component_id: None,
+                css: Vec::new(),
+                segments: Vec::new(),
+                params: Vec::new(),
+                is_dynamic: false,
+                static_params: None,
+            }],
+            layouts: Vec::new(),
+            loading: Vec::new(),
+            errors: Vec::new(),
+            not_found: Vec::new(),
+            templates: Vec::new(),
+            generated: "test".to_string(),
+        }));
+        let generations = Arc::new(WarmupGenerations::new(vec![path.clone()]));
+        let response_cache = Arc::new(ResponseCache::new(CacheConfig::default()));
+        let fast_cache = Arc::new(StaticFastCache::new());
+        let mut state =
+            test_server_state(generations, Arc::clone(&fast_cache), Arc::clone(&response_cache));
+        let mut config = Config::new(Mode::Production);
+        config.server.origin = Some("http://localhost".to_string());
+        config.caching.routes.insert(path.clone(), "public, max-age=60\n".to_string());
+        state.config = Arc::new(config);
+        state.app_router = Some(Arc::clone(&app_router));
+
+        let warm_result = warm_route(&state, &app_router, &path).await;
+
+        fs::remove_file(page_module).expect("remove test page module");
+        assert!(warm_result.is_ok(), "invalid cache control should skip warmup caching");
+        let cache_key = ResponseCache::generate_cache_key(&path, None);
+        assert!(response_cache.get(&cache_key).await.is_none());
+        assert!(!fast_cache.contains_key(&path));
     }
 
     #[tokio::test]
