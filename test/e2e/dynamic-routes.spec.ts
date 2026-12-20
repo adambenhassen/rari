@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import { waitForCacheWarmup } from './shared/cache-warmup-helpers'
 import { submitAndWaitForAction } from './shared/server-action-helpers'
 
 const BLOG_HELLO_WORLD_URL = /\/blog\/hello-world$/
@@ -205,66 +206,287 @@ test.describe('Dynamic Routes', () => {
       ).toBe(true)
     })
 
-    test('does not cache a getData throw or invalid props', async ({ request }) => {
-      for (const failure of ['throw', 'array']) {
-        const url = `/get-data-props/article?getDataFailure=${failure}&case=${Date.now()}-${Math.random()}`
+    test.describe('getData props', () => {
+      test.beforeAll(async () => {
+        await waitForCacheWarmup()
+      })
+
+      test('does not cache a getData throw or invalid props', async ({ request }) => {
+        for (const failure of ['throw', 'array']) {
+          const url = `/get-data-props/article?getDataFailure=${failure}&case=${Date.now()}-${Math.random()}`
+          const firstResponse = await request.get(url)
+          const firstBody = await firstResponse.text()
+          const secondResponse = await request.get(url)
+          const secondBody = await secondResponse.text()
+
+          expect(firstResponse.status()).toBe(200)
+          expect(secondResponse.status()).toBe(200)
+          expect(firstResponse.headers()['cache-control']).toBe('no-store')
+          expect(secondResponse.headers()['cache-control']).toBe('no-store')
+          expect(firstResponse.headers()['x-cache']).not.toBe('HIT')
+          expect(secondResponse.headers()['x-cache']).not.toBe('HIT')
+          expect(/data-testid="request-data-id">\d+</.test(firstBody)).toBe(false)
+          expect(/data-testid="request-data-id">\d+</.test(secondBody)).toBe(false)
+
+          const rscResponse = await request.get(url, { headers: { Accept: 'text/x-component' } })
+          expect(rscResponse.status()).toBe(200)
+          expect(rscResponse.headers()['cache-control']).toBe('no-store')
+        }
+      })
+
+      test('serves a cached response when getData fails on the next request', async ({
+        request,
+      }) => {
+        const cacheCase = `second-call-${Date.now()}-${Math.random()}`
+        const url = `/get-data-props/article?getDataFailure=second-call&case=${cacheCase}`
         const firstResponse = await request.get(url)
         const firstBody = await firstResponse.text()
         const secondResponse = await request.get(url)
         const secondBody = await secondResponse.text()
 
         expect(firstResponse.status()).toBe(200)
+        expect(firstResponse.headers()['x-cache']).toBe('MISS')
+        expect(/data-testid="request-data-id">\d+</.test(firstBody)).toBe(true)
         expect(secondResponse.status()).toBe(200)
-        expect(firstResponse.headers()['cache-control']).toBe('no-store')
-        expect(secondResponse.headers()['cache-control']).toBe('no-store')
-        expect(firstResponse.headers()['x-cache']).not.toBe('HIT')
+        expect(secondResponse.headers()['x-cache']).toBe('HIT')
+        expect(secondBody).toBe(firstBody)
+      })
+
+      test('returns the fallback shell when the first render fails without a cache entry', async ({
+        request,
+      }) => {
+        const slug = `render-first-${Date.now()}-${Math.random()}`
+        const url = `/get-data-props/${slug}?getDataFailure=render-first-call`
+        const response = await request.get(url)
+        const body = await response.text()
+
+        expect(response.status()).toBe(200)
+        expect(response.headers()['x-cache']).not.toBe('HIT')
+        expect(body).toContain('<!DOCTYPE html>')
+        expect(body).toContain('<body></body>')
+        expect(body).not.toContain('data-testid="request-data-id"')
+      })
+
+      test('getData props render failure serves a max-age-only cached response', async ({
+        request,
+      }) => {
+        const cacheCase = `render-second-call-${Date.now()}-${Math.random()}`
+        const url = `/get-data-props/max-age-only?getDataFailure=render-second-call&case=${cacheCase}`
+        const firstResponse = await request.get(url)
+        const firstBody = await firstResponse.text()
+        const secondResponse = await request.get(url)
+        const secondBody = await secondResponse.text()
+
+        expect(firstResponse.status()).toBe(200)
+        expect(firstResponse.headers()['x-cache']).toBe('MISS')
+        expect(firstResponse.headers()['cache-control']).toBe('max-age=3600')
+        expect(/data-testid="request-data-id">\d+</.test(firstBody)).toBe(true)
+        expect(secondResponse.status()).toBe(200)
+        expect(secondResponse.headers()['x-cache']).toBe('HIT')
+        expect(secondBody).toBe(firstBody)
+
+        const callCountResponse = await request.get(
+          `/get-data-props/max-age-only?getDataFailure=read-render-call-count&case=${cacheCase}`,
+        )
+        expect(callCountResponse.status()).toBe(200)
+        expect(await callCountResponse.text()).toContain('data-testid="request-data-id">2</p>')
+
+        const pageCallCountResponse = await request.get(
+          `/get-data-props/max-age-only?getDataFailure=read-page-call-count&case=${cacheCase}`,
+        )
+        expect(pageCallCountResponse.status()).toBe(200)
+        expect(await pageCallCountResponse.text()).toContain('data-testid="page-call-count">2</p>')
+      })
+
+      test('does not serve a private cached response after rendering fails', async ({
+        request,
+      }) => {
+        const cacheCase = `private-render-second-call-${Date.now()}-${Math.random()}`
+        const url = `/get-data-props/private-fallback?getDataFailure=render-second-call&case=${cacheCase}`
+        const firstResponse = await request.get(url, { headers: { 'X-Session': 'alice' } })
+        const firstBody = await firstResponse.text()
+        const secondResponse = await request.get(url, { headers: { 'X-Session': 'bob' } })
+        const secondBody = await secondResponse.text()
+
+        expect(firstResponse.status()).toBe(200)
+        expect(firstResponse.headers()['x-cache']).toBe('MISS')
+        expect(firstResponse.headers()['cache-control']).toBe('private, max-age=3600')
+        expect(secondResponse.status()).toBe(200)
         expect(secondResponse.headers()['x-cache']).not.toBe('HIT')
-        expect(/data-testid="request-data-id">\d+</.test(firstBody)).toBe(false)
-        expect(/data-testid="request-data-id">\d+</.test(secondBody)).toBe(false)
+        expect(secondBody).not.toBe(firstBody)
 
-        const rscResponse = await request.get(url, { headers: { Accept: 'text/x-component' } })
-        expect(rscResponse.status()).toBe(200)
-        expect(rscResponse.headers()['cache-control']).toBe('no-store')
-      }
-    })
+        const pageCallCountResponse = await request.get(
+          `/get-data-props/article?getDataFailure=read-page-call-count&case=${cacheCase}`,
+        )
+        expect(pageCallCountResponse.status()).toBe(200)
+        expect(await pageCallCountResponse.text()).toContain('data-testid="page-call-count">2</p>')
+      })
 
-    test('serves a cached response when getData fails on the next request', async ({ request }) => {
-      const cacheCase = `second-call-${Date.now()}-${Math.random()}`
-      const url = `/get-data-props/article?getDataFailure=second-call&case=${cacheCase}`
-      const firstResponse = await request.get(url)
-      const firstBody = await firstResponse.text()
-      const secondResponse = await request.get(url)
-      const secondBody = await secondResponse.text()
+      test('returns an uncached 404 when rendering calls notFound after a cached response', async ({
+        request,
+      }) => {
+        const cacheCase = `render-notfound-second-call-${Date.now()}-${Math.random()}`
+        const url = `/get-data-props/article?getDataFailure=render-notfound-second-call&case=${cacheCase}`
+        const firstResponse = await request.get(url)
+        const secondResponse = await request.get(url)
+        const secondBody = await secondResponse.text()
 
-      expect(firstResponse.status()).toBe(200)
-      expect(firstResponse.headers()['x-cache']).toBe('MISS')
-      expect(/data-testid="request-data-id">\d+</.test(firstBody)).toBe(true)
-      expect(secondResponse.status()).toBe(200)
-      expect(secondResponse.headers()['x-cache']).toBe('HIT')
-      expect(secondBody).toBe(firstBody)
-    })
+        expect(firstResponse.status()).toBe(200)
+        expect(firstResponse.headers()['x-cache']).toBe('MISS')
+        expect(secondResponse.status()).toBe(404)
+        expect(secondResponse.headers()['x-cache']).not.toBe('HIT')
+        expect(secondBody).toContain('data-testid="not-found-page"')
 
-    test('returns an uncached 404 when getData props remove a cached page', async ({ request }) => {
-      const cacheCase = `removed-${Date.now()}-${Math.random()}`
-      const url = `/get-data-props/article?getDataFailure=second-notfound&case=${cacheCase}`
-      const first = await request.get(url)
-      const etag = first.headers().etag
+        const pageCallCountResponse = await request.get(
+          `/get-data-props/article?getDataFailure=read-page-call-count&case=${cacheCase}`,
+        )
+        expect(await pageCallCountResponse.text()).toContain('data-testid="page-call-count">2</p>')
+      })
 
-      expect(first.status()).toBe(200)
-      expect(first.headers()['x-cache']).toBe('MISS')
-      expect(etag).toBeDefined()
-      if (!etag) throw new Error('Cached page did not return an ETag')
+      test('does not reuse cached HTML when the failed page reads request data', async ({
+        request,
+      }) => {
+        const cacheCase = `request-page-render-${Date.now()}-${Math.random()}`
+        const url = `/get-data-props/article?getDataFailure=page-request-data-render-second-call&case=${cacheCase}`
+        const firstResponse = await request.get(url)
+        const firstBody = await firstResponse.text()
+        const secondResponse = await request.get(url, { headers: { 'X-Session': 'bob' } })
+        const secondBody = await secondResponse.text()
 
-      const removed = await request.get(url, { headers: { 'If-None-Match': etag } })
-      expect(removed.status()).toBe(404)
-      expect(removed.headers()['cache-control']).toBe('no-store')
-      expect(removed.headers()['x-cache']).not.toBe('HIT')
-      expect(await removed.text()).toContain('data-testid="not-found-page"')
+        expect(firstResponse.status()).toBe(200)
+        expect(firstResponse.headers()['x-cache']).toBe('MISS')
+        expect(secondResponse.status()).toBe(200)
+        expect(secondResponse.headers()['cache-control']).toBe('no-store')
+        expect(secondResponse.headers()['x-cache']).not.toBe('HIT')
+        expect(secondBody).not.toBe(firstBody)
 
-      const navigation = await request.get(url, { headers: { Accept: 'text/x-component' } })
-      expect(navigation.status()).toBe(404)
-      expect(navigation.headers()['cache-control']).toBe('no-store')
-      expect(navigation.headers()['x-cache']).not.toBe('HIT')
+        const pageCallCountResponse = await request.get(
+          `/get-data-props/article?getDataFailure=read-page-call-count&case=${cacheCase}`,
+        )
+        expect(await pageCallCountResponse.text()).toContain('data-testid="page-call-count">2</p>')
+      })
+
+      test('does not serve a cached response when the failed render marks it unavailable', async ({
+        request,
+      }) => {
+        const cacheCase = `unavailable-render-${Date.now()}-${Math.random()}`
+        const url = `/get-data-props/article?getDataFailure=unavailable-render-second-call&case=${cacheCase}`
+        const firstResponse = await request.get(url)
+        const firstBody = await firstResponse.text()
+        const secondResponse = await request.get(url)
+        const secondBody = await secondResponse.text()
+
+        expect(firstResponse.status()).toBe(200)
+        expect(firstResponse.headers()['x-cache']).toBe('MISS')
+        expect(firstBody).toContain('data-testid="request-data-id"')
+        expect(secondResponse.status()).toBe(503)
+        expect(secondResponse.headers()['cache-control']).toBe('no-store')
+        expect(secondResponse.headers()['x-cache']).not.toBe('HIT')
+        expect(secondBody).not.toBe(firstBody)
+      })
+
+      test('keeps a streaming loading route uncached after a render failure', async ({
+        request,
+      }) => {
+        const url = `/get-data-render-loading/article?case=loading-${Date.now()}-${Math.random()}`
+        const firstResponse = await request.get(url)
+        const secondResponse = await request.get(url)
+
+        expect(firstResponse.status()).toBe(200)
+        expect(firstResponse.headers()['x-render-mode']).toBe('streaming')
+        expect(firstResponse.headers()['x-cache']).not.toBe('HIT')
+        expect(secondResponse.status()).toBe(200)
+        expect(secondResponse.headers()['x-render-mode']).toBe('streaming')
+        expect(secondResponse.headers()['x-cache']).not.toBe('HIT')
+      })
+
+      test('serves a public warmup response after a render failure', async ({
+        request,
+      }, testInfo) => {
+        test.skip(
+          testInfo.project.name !== 'Desktop Chrome',
+          'warmup counter is shared by projects',
+        )
+        const url = '/get-data-props/public-warmup-fallback'
+        const resetResponse = await request.get(`${url}?getDataFailure=reset-warmup-fallback-count`)
+        expect(resetResponse.status()).toBe(200)
+        const firstResponse = await request.get(url)
+        const firstBody = await firstResponse.text()
+        const secondResponse = await request.get(url)
+
+        expect(firstResponse.status()).toBe(200)
+        expect(firstResponse.headers()['x-cache']).toBe('HIT')
+        expect(firstResponse.headers()['cache-control']).toBe('public, max-age=3600')
+        expect(secondResponse.status()).toBe(200)
+        expect(secondResponse.headers()['x-cache']).toBe('HIT')
+        expect(secondResponse.headers().vary.toLowerCase()).toContain('accept-encoding')
+        expect(await secondResponse.text()).toBe(firstBody)
+
+        const pageCallCountResponse = await request.get(
+          `${url}?getDataFailure=read-warmup-page-call-count`,
+        )
+        const pageCallCount = Number(
+          /data-testid="page-call-count">(\d+)</.exec(await pageCallCountResponse.text())?.[1],
+        )
+        expect(pageCallCountResponse.status()).toBe(200)
+        expect(pageCallCount).toBeGreaterThan(0)
+      })
+
+      test('does not serve a private warmup response after a render failure', async ({
+        request,
+      }, testInfo) => {
+        test.skip(
+          testInfo.project.name !== 'Desktop Chrome',
+          'warmup counter is shared by projects',
+        )
+        const url = '/get-data-props/private-warmup-fallback'
+        const resetResponse = await request.get(`${url}?getDataFailure=reset-warmup-fallback-count`)
+        expect(resetResponse.status()).toBe(200)
+        const firstResponse = await request.get(url)
+        const firstBody = await firstResponse.text()
+        const secondResponse = await request.get(url)
+
+        expect(firstResponse.status()).toBe(200)
+        expect(firstResponse.headers()['x-cache']).toBe('HIT')
+        expect(firstResponse.headers()['cache-control']).toBe('private, max-age=3600')
+        expect(secondResponse.status()).toBe(200)
+        expect(secondResponse.headers()['x-cache']).not.toBe('HIT')
+        expect(await secondResponse.text()).not.toBe(firstBody)
+
+        const pageCallCountResponse = await request.get(
+          `${url}?getDataFailure=read-warmup-page-call-count`,
+        )
+        const pageCallCount = Number(
+          /data-testid="page-call-count">(\d+)</.exec(await pageCallCountResponse.text())?.[1],
+        )
+        expect(pageCallCountResponse.status()).toBe(200)
+        expect(pageCallCount).toBeGreaterThan(0)
+      })
+
+      test('returns an uncached 404 when getData props remove a cached page', async ({
+        request,
+      }) => {
+        const cacheCase = `removed-${Date.now()}-${Math.random()}`
+        const url = `/get-data-props/article?getDataFailure=second-notfound&case=${cacheCase}`
+        const first = await request.get(url)
+        const etag = first.headers().etag
+
+        expect(first.status()).toBe(200)
+        expect(first.headers()['x-cache']).toBe('MISS')
+        expect(etag).toBeDefined()
+        if (!etag) throw new Error('Cached page did not return an ETag')
+
+        const removed = await request.get(url, { headers: { 'If-None-Match': etag } })
+        expect(removed.status()).toBe(404)
+        expect(removed.headers()['cache-control']).toBe('no-store')
+        expect(removed.headers()['x-cache']).not.toBe('HIT')
+        expect(await removed.text()).toContain('data-testid="not-found-page"')
+
+        const navigation = await request.get(url, { headers: { Accept: 'text/x-component' } })
+        expect(navigation.status()).toBe(404)
+        expect(navigation.headers()['cache-control']).toBe('no-store')
+        expect(navigation.headers()['x-cache']).not.toBe('HIT')
+      })
     })
 
     test('should render dynamic route with slug parameter', async ({ page }) => {

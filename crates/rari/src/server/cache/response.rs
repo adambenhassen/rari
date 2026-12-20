@@ -490,12 +490,13 @@ impl RouteCachePolicy {
     /// means "browsers revalidate, shared caches hold for an hour", reading
     /// only `max-age` there would disable caching the route asked for.
     pub fn max_age_from_cache_control(cache_control: &str) -> Option<u64> {
-        let directive_value = |prefix: &str| {
+        let directive_value = |name: &str| {
             cache_control.split(',').find_map(|directive| {
-                directive.trim().strip_prefix(prefix).and_then(|v| v.trim().parse().ok())
+                let (key, value) = directive.split_once('=')?;
+                if key.trim().eq_ignore_ascii_case(name) { value.trim().parse().ok() } else { None }
             })
         };
-        directive_value("s-maxage=").or_else(|| directive_value("max-age="))
+        directive_value("s-maxage").or_else(|| directive_value("max-age"))
     }
 
     pub fn from_cache_control(cache_control: &str, route_path: &str) -> Self {
@@ -505,7 +506,9 @@ impl RouteCachePolicy {
         for directive in cache_control.split(',') {
             let directive = directive.trim();
 
-            if directive == "no-store" || directive == "no-cache" {
+            if directive.eq_ignore_ascii_case("no-store")
+                || directive.eq_ignore_ascii_case("no-cache")
+            {
                 policy.enabled = false;
                 return policy;
             }
@@ -1456,6 +1459,8 @@ mod tests {
     fn test_max_age_from_cache_control() {
         let max_age = RouteCachePolicy::max_age_from_cache_control;
         assert_eq!(max_age("public, max-age=60"), Some(60));
+        assert_eq!(max_age("Max-Age=60"), Some(60));
+        assert_eq!(max_age("max-age=0, S-MaxAge = 3600"), Some(3600));
         assert_eq!(max_age("max-age=3600, stale-while-revalidate=86400"), Some(3600));
         assert_eq!(max_age("max-age=0, s-maxage=3600"), Some(3600));
         assert_eq!(max_age("s-maxage=60"), Some(60));
@@ -1469,11 +1474,17 @@ mod tests {
     fn test_route_cache_policy_no_store() {
         let policy = RouteCachePolicy::from_cache_control("no-store", "/test");
         assert!(!policy.enabled);
+        let policy =
+            RouteCachePolicy::from_cache_control("No-Store, max-age=0, S-MaxAge=3600", "/test");
+        assert!(!policy.enabled);
     }
 
     #[test]
     fn test_route_cache_policy_no_cache() {
         let policy = RouteCachePolicy::from_cache_control("no-cache", "/test");
+        assert!(!policy.enabled);
+        let policy =
+            RouteCachePolicy::from_cache_control("No-Cache, max-age=0, S-MaxAge=3600", "/test");
         assert!(!policy.enabled);
     }
 

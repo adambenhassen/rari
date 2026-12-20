@@ -18,6 +18,9 @@ export default defineConfig({
           '/server-response-fallback/*': 'public, max-age=60',
           '/server-response-streaming': 'public, max-age=60',
           // Keep prewarmed fixtures fresh while isolated server tests run.
+          '/get-data-props/private-fallback': 'private, max-age=3600',
+          '/get-data-props/private-warmup-fallback': 'private, max-age=3600',
+          '/get-data-props/max-age-only': 'max-age=3600',
           '/get-data-props/*': 'public, max-age=3600',
           '/get-data-static': 'public, max-age=60',
           '/runtime-health-blocker': 'no-store',

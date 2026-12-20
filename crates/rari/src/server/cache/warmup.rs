@@ -6,7 +6,7 @@ use std::{
     time::Instant,
 };
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue, header::CACHE_CONTROL};
 use dashmap::DashMap;
 use futures::stream::{self, StreamExt};
 use rari_error::RariError;
@@ -25,7 +25,10 @@ use crate::{
         middleware::request_context::RequestContext,
         routing::{
             AppRouteMatch, AppRouter,
-            app::{collect_page_metadata, wrap_html_with_metadata},
+            app::{
+                cache::insert_response_cache_vary_header, collect_page_metadata,
+                wrap_html_with_metadata,
+            },
             types::ParamValue,
         },
     },
@@ -199,6 +202,20 @@ pub async fn warm_cache(state: &ServerState) {
     );
 }
 
+fn warmup_cache_control_header(path: &str, cache_control: &str) -> Option<HeaderValue> {
+    match HeaderValue::from_str(cache_control) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::warn!(
+                route = path,
+                %error,
+                "Skipping cache warmup because Cache-Control is invalid"
+            );
+            None
+        }
+    }
+}
+
 #[expect(clippy::too_many_lines)]
 async fn warm_route(
     state: &ServerState,
@@ -312,16 +329,28 @@ async fn warm_route(
     let html_cache_key = response::ResponseCache::generate_cache_key(path, None);
     let cache_control = state.config.get_cache_control_for_route(path);
     let cache_policy = response::RouteCachePolicy::from_cache_control(cache_control, path);
-    let for_response_cache = cache_policy.enabled
+    let response_cache_enabled = cache_policy.enabled
         && state.response_cache.config.enabled
         && state.config.server.origin.is_some();
+    let cache_control_header = if response_cache_enabled {
+        let Some(value) = warmup_cache_control_header(path, cache_control) else {
+            return Ok(());
+        };
+        Some(value)
+    } else {
+        None
+    };
 
     let html = wrap_html_with_metadata(html, state);
     let etag = response::ResponseCache::generate_etag(html.as_bytes());
 
-    let html_cache_entry = if for_response_cache {
+    let html_cache_entry = if let Some(cache_control_header) = cache_control_header {
         let merged_tags = super::merge_page_cache_tags(state, cache_policy.tags.clone()).await;
         let body_bytes = bytes::Bytes::from(html);
+
+        let mut cache_headers = HeaderMap::new();
+        cache_headers.insert(CACHE_CONTROL, cache_control_header);
+        insert_response_cache_vary_header(&mut cache_headers, None, true);
 
         let (compressed_gzip, compressed_zstd, compressed_br) =
             compress_all_encodings(body_bytes.clone(), CompressionProfile::Precompressed).await;
@@ -349,7 +378,7 @@ async fn warm_route(
             prebuilt,
             response: response::CachedResponse {
                 body: body_bytes,
-                headers: HeaderMap::new(),
+                headers: cache_headers,
                 metadata: response::CacheMetadata {
                     cached_at: Instant::now(),
                     ttl: cache_policy.ttl,
@@ -368,6 +397,7 @@ async fn warm_route(
     } else {
         None
     };
+    let for_response_cache = html_cache_entry.is_some();
 
     let rsc_result = layout_renderer
         .render_route(&route_match, &context, Some(Arc::clone(&request_context)))
@@ -547,7 +577,7 @@ mod tests {
 
     use axum::{
         extract::{Query, State},
-        http::{HeaderMap, StatusCode},
+        http::{HeaderMap, HeaderValue, StatusCode},
     };
     use bytes::Bytes;
     use rustc_hash::FxHashMap;
@@ -558,7 +588,7 @@ mod tests {
 
     use super::{
         WarmupCacheEntries, WarmupGenerations, WarmupHtmlCacheEntry, WarmupResponseCacheEntry,
-        publish_warmed_render, store_warmed_render,
+        publish_warmed_render, store_warmed_render, warmup_cache_control_header,
     };
     use crate::{
         RscHtmlRenderer, RscRenderer,
@@ -724,6 +754,15 @@ mod tests {
         assert!(!static_fast_cache.contains_key("/maintenance"));
         assert!(response_cache.get("html-key").await.is_none());
         assert!(response_cache.get("rsc-key").await.is_none());
+    }
+
+    #[test]
+    fn invalid_cache_control_is_not_a_warmup_cache_header() {
+        assert!(warmup_cache_control_header("/x", "public, max-age=60\n").is_none());
+        assert_eq!(
+            warmup_cache_control_header("/x", "public, max-age=60"),
+            Some(HeaderValue::from_static("public, max-age=60"))
+        );
     }
 
     #[tokio::test]

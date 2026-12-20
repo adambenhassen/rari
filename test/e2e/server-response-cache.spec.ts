@@ -300,6 +300,24 @@ test('Fast hits without getData do not wait for dynamic metadata', async ({ requ
     expect(aliceMetadataHit.headers()['cache-control']).toBe('private, no-cache')
     expect(await aliceMetadataHit.text()).toMatch(/<title[^>]*>Session alice<\/title>/)
 
+    const metadataFallbackSlug = `fallback-${Date.now()}-${Math.random()}`
+    const metadataFallbackUrl = `${origin}/cache-metadata-fallback/${metadataFallbackSlug}`
+    const initialMetadataFallback = await request.get(metadataFallbackUrl)
+    expect(initialMetadataFallback.status()).toBe(200)
+    expect(initialMetadataFallback.headers()['x-cache']).toBe('MISS')
+    expect(initialMetadataFallback.headers()['cache-control']).toBe(
+      'public, max-age=31536000, stale-while-revalidate=86400',
+    )
+    expect(await initialMetadataFallback.text()).toMatch(
+      /<title[^>]*>Cached metadata before failure<\/title>/,
+    )
+
+    const failedMetadataFallback = await request.get(metadataFallbackUrl, {
+      headers: { 'X-Session': 'alice' },
+    })
+    expect(failedMetadataFallback.status()).toBe(200)
+    expect(failedMetadataFallback.headers()['x-cache']).not.toBe('HIT')
+
     hold = true
     const blockingStatic = request.get(`${origin}/cache-availability-metadata/block-static`, {
       timeout: 15_000,
