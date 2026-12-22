@@ -13,10 +13,11 @@ use rustc_hash::FxHashMap;
 #[cfg(test)]
 use crate::runtime::factory::assert_v8_runtime_init_held_by_current_thread;
 use crate::runtime::{
-    ext,
+    JsHeapLimit, ext,
     factory::{
         V8RuntimeInitGuard,
         create_params::runtime_create_params,
+        heap_metrics::{V8HeapMetricsState, configure_heap_metrics},
         lock_v8_runtime_init,
         utils::constants::{ENV_INJECTION_SCRIPT, MODULE_CHECK_SCRIPT, NODE_BOOTSTRAP_SCRIPT},
     },
@@ -71,8 +72,17 @@ fn sync_bootstrap_options(runtime: &JsRuntime, has_node_modules_dir: bool) {
 static RUNTIME_SNAPSHOT: &[u8] = include_bytes!("../../../snapshots/RARI_SNAPSHOT.bin");
 include!("../../../snapshots/residual_lazy_sources.rs");
 
+#[cfg(test)]
 pub fn build_js_runtime(
     env_vars: Option<FxHashMap<String, String>>,
+) -> Result<(JsRuntime, Rc<RariModuleLoader>), RariError> {
+    build_js_runtime_with_heap_limit(env_vars, None, Arc::new(V8HeapMetricsState::default()))
+}
+
+pub fn build_js_runtime_with_heap_limit(
+    env_vars: Option<FxHashMap<String, String>>,
+    heap_limit: Option<JsHeapLimit>,
+    heap_metrics: Arc<V8HeapMetricsState>,
 ) -> Result<(JsRuntime, Rc<RariModuleLoader>), RariError> {
     let streaming_ops = get_streaming_ops();
 
@@ -105,9 +115,11 @@ pub fn build_js_runtime(
         startup_snapshot: Some(RUNTIME_SNAPSHOT),
         residual_lazy_esm_sources: residual_lazy_esm_sources(),
         residual_lazy_js_sources: RESIDUAL_LAZY_JS_SOURCES,
-        create_params: Some(runtime_create_params(init_guard)),
+        create_params: Some(runtime_create_params(init_guard, heap_limit)),
         ..Default::default()
     });
+
+    configure_heap_metrics(&mut runtime, heap_metrics, heap_limit);
 
     runtime
         .lazy_init_extensions(lazy_args)

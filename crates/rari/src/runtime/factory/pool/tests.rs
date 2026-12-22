@@ -25,9 +25,31 @@ use crate::{
     runtime::{
         cpu_profiler,
         factory::{interface::QueueStreamingScriptFuture, shutdown_profiled_runtimes},
+        parse_js_heap_limit_mb,
     },
     server::middleware::request_context::RequestContext,
 };
+
+#[tokio::test]
+#[expect(clippy::expect_used, reason = "The rebuild fixture uses a parsed fixed heap cap")]
+async fn rebuilding_runtime_preserves_the_js_heap_limit() {
+    let heap_limit = parse_js_heap_limit_mb("128").expect("valid 128 MiB heap limit");
+    let expected_limit = heap_limit.bytes();
+    let pool = JsRuntimePool::with_heap_limit(1, None, Some(heap_limit))
+        .expect("create capped JS runtime pool");
+    let _lease = pool.acquire_slot_lease(0).await.expect("acquire runtime slot lease");
+    let rebuilt_runtime = pool.rebuild_slot_held(0).expect("rebuild capped JS runtime");
+    rebuilt_runtime
+        .execute_script("rebuilt_heap_limit_ready".into(), "0".into())
+        .await
+        .expect("rebuilt runtime should start");
+
+    let reported_limit = pool.v8_heap_metrics()[0].1.limit_bytes;
+    assert!(
+        reported_limit.abs_diff(expected_limit) <= expected_limit / 20,
+        "rebuilt runtime reported heap limit {reported_limit} instead of approximately {expected_limit}"
+    );
+}
 
 struct CountingRuntime {
     calls: Arc<AtomicUsize>,
@@ -237,6 +259,7 @@ fn separate_profiled_pools_keep_retention_groups_isolated() {
             None,
             Some(cpu_profiler::profile_config_for_test(profile_dir.clone())),
             1,
+            None,
         ),
     )
     .expect("create profile-enabled request pool");
@@ -249,6 +272,7 @@ fn separate_profiled_pools_keep_retention_groups_isolated() {
             None,
             Some(cpu_profiler::profile_config_for_test(profile_dir.clone())),
             1,
+            None,
         ),
     )
     .expect("create profile-enabled cache-warmup pool");

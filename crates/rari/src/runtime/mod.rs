@@ -1,4 +1,4 @@
-use std::{env, future::Future, sync::Arc};
+use std::{env, future::Future, num::NonZeroUsize, sync::Arc};
 
 use rari_error::RariError;
 use rustc_hash::FxHashMap;
@@ -21,6 +21,22 @@ use crate::server::{
 };
 
 pub const DEFAULT_JS_POOL_SIZE: usize = 1;
+pub(crate) const JS_HEAP_LIMIT_ENV: &str = "RARI_JS_HEAP_LIMIT_MB";
+const MEBIBYTE: usize = 1024 * 1024;
+
+/// A validated whole-MiB limit for a V8 runtime.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct JsHeapLimit(NonZeroUsize);
+
+impl JsHeapLimit {
+    pub(crate) const fn mebibytes(self) -> usize {
+        self.0.get()
+    }
+
+    pub(crate) const fn bytes(self) -> usize {
+        self.0.get() * MEBIBYTE
+    }
+}
 
 pub struct JsExecutionRuntime {
     pool: Arc<JsRuntimePool>,
@@ -52,21 +68,75 @@ fn pool_size_from_env() -> usize {
         .unwrap_or(DEFAULT_JS_POOL_SIZE)
 }
 
+fn parse_js_heap_limit_mb(value: &str) -> Result<JsHeapLimit, RariError> {
+    let invalid = || {
+        RariError::configuration(format!(
+            "{JS_HEAP_LIMIT_ENV} value {value:?} must be a positive whole number of MiB"
+        ))
+    };
+    let too_large = || {
+        RariError::configuration(format!(
+            "{JS_HEAP_LIMIT_ENV} value {value:?} is too large to represent as a byte limit"
+        ))
+    };
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let mebibytes = value.parse::<usize>().map_err(|_| too_large())?;
+    let mebibytes = NonZeroUsize::new(mebibytes).ok_or_else(invalid)?;
+    mebibytes.get().checked_mul(MEBIBYTE).ok_or_else(too_large)?;
+    Ok(JsHeapLimit(mebibytes))
+}
+
+pub(crate) fn js_heap_limit_from_env() -> Result<Option<JsHeapLimit>, RariError> {
+    match env::var(JS_HEAP_LIMIT_ENV) {
+        Ok(value) => parse_js_heap_limit_mb(&value).map(Some),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(RariError::configuration(format!(
+            "{JS_HEAP_LIMIT_ENV} must be a positive whole number of MiB"
+        ))),
+    }
+}
+
 #[expect(clippy::missing_errors_doc)]
 impl JsExecutionRuntime {
+    #[expect(
+        clippy::expect_used,
+        reason = "The existing infallible constructor must fail fast on invalid configuration"
+    )]
     pub fn new(env_vars: Option<FxHashMap<String, String>>) -> Self {
-        Self::with_pool_size(env_vars, pool_size_from_env())
+        Self::try_with_pool_size(env_vars, pool_size_from_env())
+            .expect("invalid RARI_JS_HEAP_LIMIT_MB prevents runtime startup")
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The existing infallible constructor must fail fast on invalid configuration"
+    )]
     pub fn with_pool_size(env_vars: Option<FxHashMap<String, String>>, pool_size: usize) -> Self {
-        let pool_size = pool_size.max(1);
-        #[expect(
-            clippy::expect_used,
-            reason = "JsRuntimePool::new only fails when size is 0, which is prevented above"
-        )]
-        let pool = JsRuntimePool::new(pool_size, env_vars)
-            .expect("JS runtime pool construction cannot fail for size >= 1");
+        Self::try_with_pool_size(env_vars, pool_size)
+            .expect("invalid RARI_JS_HEAP_LIMIT_MB prevents runtime startup")
+    }
 
+    pub(crate) fn try_with_pool_size(
+        env_vars: Option<FxHashMap<String, String>>,
+        pool_size: usize,
+    ) -> Result<Self, RariError> {
+        let pool_size = pool_size.max(1);
+        let pool = JsRuntimePool::new(pool_size, env_vars)?;
+
+        Ok(Self { pool })
+    }
+
+    #[cfg(test)]
+    #[expect(clippy::expect_used, reason = "The test pool uses valid fixed limits")]
+    pub(crate) fn with_pool_size_and_heap_limit(
+        env_vars: Option<FxHashMap<String, String>>,
+        pool_size: usize,
+        heap_limit: Option<JsHeapLimit>,
+    ) -> Self {
+        let pool = JsRuntimePool::with_heap_limit(pool_size.max(1), env_vars, heap_limit)
+            .expect("test JS runtime pool construction should succeed");
         Self { pool }
     }
 
@@ -76,6 +146,10 @@ impl JsExecutionRuntime {
 
     pub fn pool_size(&self) -> usize {
         self.pool.size()
+    }
+
+    pub fn v8_heap_metrics(&self) -> Vec<(usize, factory::V8HeapMetrics)> {
+        self.pool.v8_heap_metrics()
     }
 
     pub fn set_setup_mode(&self, on: bool) {
@@ -333,17 +407,226 @@ impl JsExecutionRuntime {
 #[expect(clippy::expect_used)]
 mod tests {
     use std::{
+        env,
         future::pending,
         io,
+        process::{Command, Stdio},
         sync::Arc,
+        thread,
         time::{Duration, Instant},
     };
 
+    use axum::{Router, http::StatusCode, routing::get, serve};
     use rari_error::RariError;
-    use tokio::{sync::mpsc, time::Instant as TokioInstant};
+    use reqwest::get as request_get;
+    use tokio::{net::TcpListener, sync::mpsc, time::Instant as TokioInstant};
     use tracing::subscriber::set_global_default;
 
     use super::{JsExecutionRuntime, factory::utils::v8::run_event_loop_until_settled};
+
+    const MIB: usize = 1024 * 1024;
+
+    #[test]
+    fn js_heap_limit_requires_a_positive_whole_number_of_mebibytes() {
+        let heap_limit = super::parse_js_heap_limit_mb("128").expect("valid heap limit");
+        assert_eq!(heap_limit.mebibytes(), 128);
+        assert_eq!(heap_limit.bytes(), 128 * MIB);
+
+        for value in ["0", "-1", "abc"] {
+            let error = super::parse_js_heap_limit_mb(value).expect_err("invalid heap limit");
+            assert!(error.to_string().contains("RARI_JS_HEAP_LIMIT_MB"));
+            assert!(error.to_string().contains(value));
+        }
+
+        for value in [u64::MAX.to_string(), (1_u64 << 44).to_string()] {
+            let error = super::parse_js_heap_limit_mb(&value).expect_err("oversized heap limit");
+            assert!(error.to_string().contains("too large"), "unexpected error: {error}");
+            assert!(error.to_string().contains(&value), "error did not echo {value}: {error}");
+        }
+    }
+
+    #[test]
+    fn invalid_heap_limit_environment_refuses_runtime_pool_startup() -> Result<(), String> {
+        const CHILD_VALUE: &str = "RARI_TEST_INVALID_JS_HEAP_LIMIT_VALUE";
+        if let Ok(value) = env::var(CHILD_VALUE) {
+            let Err(error) = JsExecutionRuntime::try_with_pool_size(None, 1) else {
+                return Err(format!("runtime pool accepted invalid heap limit {value:?}"));
+            };
+            if !error.to_string().contains("RARI_JS_HEAP_LIMIT_MB") {
+                return Err(format!("heap limit error did not name the variable: {error}"));
+            }
+            return Ok(());
+        }
+
+        for value in ["0", "-1", "abc"] {
+            let output = Command::new(env::current_exe().expect("test executable path"))
+                .args([
+                    "--exact",
+                    "runtime::tests::invalid_heap_limit_environment_refuses_runtime_pool_startup",
+                    "--nocapture",
+                ])
+                .env(CHILD_VALUE, value)
+                .env(super::JS_HEAP_LIMIT_ENV, value)
+                .output()
+                .expect("invalid heap limit child should start");
+            assert!(
+                output.status.success(),
+                "runtime pool accepted {value:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn js_heap_limit_is_exported_and_unset_keeps_the_default() {
+        let default_runtime = JsExecutionRuntime::with_pool_size_and_heap_limit(None, 1, None);
+        default_runtime
+            .execute_script("default_heap_limit_ready".into(), "0".into())
+            .await
+            .expect("uncapped runtime should start");
+        let default_limit = default_runtime.v8_heap_metrics()[0].1.limit_bytes;
+
+        let heap_limit = super::parse_js_heap_limit_mb("128").expect("valid heap limit");
+        let expected_limit = heap_limit.bytes();
+        let capped_runtime =
+            JsExecutionRuntime::with_pool_size_and_heap_limit(None, 1, Some(heap_limit));
+        capped_runtime
+            .execute_script("capped_heap_limit_ready".into(), "0".into())
+            .await
+            .expect("capped runtime should start");
+        let metrics = capped_runtime.v8_heap_metrics();
+        assert_eq!(metrics.len(), 1);
+        let reported_limit = metrics[0].1.limit_bytes;
+        assert!(
+            reported_limit.abs_diff(expected_limit) <= expected_limit / 20,
+            "reported heap limit {reported_limit} is not within 5% of {expected_limit}"
+        );
+        assert!(default_limit > reported_limit, "uncapped V8 default should exceed the cap");
+    }
+
+    #[tokio::test]
+    async fn unretained_js_allocations_trigger_garbage_collection_under_the_cap() {
+        let heap_limit = super::parse_js_heap_limit_mb("128").expect("valid heap limit");
+        let runtime =
+            Arc::new(JsExecutionRuntime::with_pool_size_and_heap_limit(None, 1, Some(heap_limit)));
+        runtime
+            .execute_script("allocation_gc_baseline".into(), "0".into())
+            .await
+            .expect("runtime initialization should complete before taking the GC baseline");
+        let initial_metrics = runtime.v8_heap_metrics()[0].1;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fixture route");
+        let address = listener.local_addr().expect("read fixture route address");
+        let route_runtime = Arc::clone(&runtime);
+        let app = Router::new().route(
+            "/allocation-fixture",
+            get(move || {
+                let runtime = Arc::clone(&route_runtime);
+                async move {
+                    let result = runtime
+                        .execute_script(
+                            "unretained_heap_allocations".into(),
+                            "(() => { \
+                                for (let round = 0; round < 12; round++) { \
+                                    let batch = new Array(200_000); \
+                                    for (let i = 0; i < batch.length; i++) { \
+                                        batch[i] = { value: `${round}:${i}:${'x'.repeat(64)}` }; \
+                                    } \
+                                    batch = null; \
+                                } \
+                                return 200; \
+                            })()"
+                                .into(),
+                        )
+                        .await
+                        .expect("unretained allocations should complete under the heap cap");
+                    if result.as_u64() == Some(200) {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            serve(listener, app).await.expect("fixture route server should stay healthy");
+        });
+        for request_number in 0..3 {
+            let response = request_get(format!("http://{address}/allocation-fixture"))
+                .await
+                .expect("allocation fixture request should succeed");
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "allocation request {request_number} should return 200",
+            );
+        }
+        server.abort();
+
+        let metrics = runtime.v8_heap_metrics();
+        assert!(
+            metrics[0].1.gc_count > initial_metrics.gc_count,
+            "GC count did not increase after the allocation requests",
+        );
+        assert!(
+            metrics[0].1.gc_pause_nanos > initial_metrics.gc_pause_nanos,
+            "GC pause time did not increase after the allocation requests",
+        );
+    }
+
+    #[tokio::test]
+    async fn js_heap_limit_process_exits_nonzero_with_a_limit_message() -> Result<(), String> {
+        const CHILD_FLAG: &str = "RARI_TEST_JS_HEAP_LIMIT_CHILD";
+
+        if env::var_os(CHILD_FLAG).is_some() {
+            let heap_limit = super::parse_js_heap_limit_mb("64").expect("valid heap limit");
+            let runtime =
+                JsExecutionRuntime::with_pool_size_and_heap_limit(None, 1, Some(heap_limit));
+            let result = runtime
+                .execute_script(
+                    "retain_until_heap_limit".into(),
+                    "globalThis.__retained = Array.from({ length: 1_000_000 }, (_, i) => \
+                     ({ value: `${i}:${'x'.repeat(128)}` })); 200"
+                        .into(),
+                )
+                .await;
+            return Err(format!("retaining objects unexpectedly completed: {result:?}"));
+        }
+
+        let mut child = Command::new("sh")
+            .args(["-c", "ulimit -c 0; exec \"$@\"", "heap-limit-test"])
+            .arg(env::current_exe().expect("test executable path"))
+            .args([
+                "--exact",
+                "runtime::tests::js_heap_limit_process_exits_nonzero_with_a_limit_message",
+                "--nocapture",
+            ])
+            .env(CHILD_FLAG, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("heap limit child should start");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if child.try_wait().expect("child status should be readable").is_some() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                child.kill().expect("timed-out child should be killable");
+                child.wait().expect("timed-out child should be reaped");
+                return Err("heap limit child did not exit within 10 seconds".to_string());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().expect("child output should be readable");
+        assert!(!output.status.success(), "heap limit child exited successfully");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("JS heap limit was reached: 64 MiB"),
+            "missing heap limit message: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
 
     /// Runs settling calls on a busy event loop, checks each value, and returns the fastest call.
     async fn fastest_settling_call() -> Duration {

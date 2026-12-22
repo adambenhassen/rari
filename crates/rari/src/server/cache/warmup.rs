@@ -18,6 +18,7 @@ use crate::{
         ChunkedContentType, LayoutRenderContext, LayoutRenderer, PageData, drain_chunked_stream,
         types::RenderResult,
     },
+    runtime::JsExecutionRuntime,
     server::{
         ServerState,
         cache::response,
@@ -45,6 +46,7 @@ pub(crate) struct WarmupGenerations {
     invalidation_generation: AtomicU64,
     invalidations_in_flight: AtomicUsize,
     publication_lock: Mutex<()>,
+    runtime_for_metrics: parking_lot::RwLock<Option<Arc<JsExecutionRuntime>>>,
 }
 
 pub(crate) struct WarmupInvalidation<'a>(&'a WarmupGenerations);
@@ -66,7 +68,16 @@ impl WarmupGenerations {
             invalidation_generation: AtomicU64::new(0),
             invalidations_in_flight: AtomicUsize::new(0),
             publication_lock: Mutex::new(()),
+            runtime_for_metrics: parking_lot::RwLock::new(None),
         }
+    }
+
+    pub(crate) fn set_runtime_for_metrics(&self, runtime: Arc<JsExecutionRuntime>) {
+        *self.runtime_for_metrics.write() = Some(runtime);
+    }
+
+    pub(crate) fn runtime_for_metrics(&self) -> Option<Arc<JsExecutionRuntime>> {
+        self.runtime_for_metrics.read().clone()
     }
 
     fn route(&self, path: &str) -> Option<Arc<AtomicU64>> {
@@ -102,6 +113,7 @@ impl WarmupGenerations {
     pub(crate) fn finish(&self) {
         self.active.store(false, Ordering::Release);
         self.routes.clear();
+        self.runtime_for_metrics.write().take();
     }
 }
 
@@ -613,6 +625,20 @@ mod tests {
             routing::app::handle_app_route,
         },
     };
+
+    #[test]
+    fn finishing_warmup_releases_its_metrics_runtime() {
+        let warmup = WarmupGenerations::new(vec!["/".to_string()]);
+        let runtime = Arc::new(JsExecutionRuntime::with_pool_size_and_heap_limit(None, 1, None));
+        let runtime_weak = Arc::downgrade(&runtime);
+        warmup.set_runtime_for_metrics(Arc::clone(&runtime));
+        drop(runtime);
+
+        assert!(runtime_weak.upgrade().is_some(), "warmup metrics should retain the active pool");
+        warmup.finish();
+        assert!(warmup.runtime_for_metrics().is_none(), "finished warmup must not export metrics");
+        assert!(runtime_weak.upgrade().is_none(), "finished warmup should release its runtime");
+    }
 
     struct TestModuleCleanup(PathBuf);
 

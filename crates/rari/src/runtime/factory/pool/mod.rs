@@ -37,9 +37,9 @@ pub use handle::PooledRuntime;
 pub use lease::LeasedRequestRuntime;
 pub use strategy::{PickStrategy, RoundRobinStrategy};
 
-use super::interface::JsRuntimeInterface;
+use super::interface::{JsRuntimeInterface, V8HeapMetrics};
 use crate::{
-    runtime::cpu_profiler,
+    runtime::{JsHeapLimit, cpu_profiler, js_heap_limit_from_env},
     server::middleware::request_context::{RequestContext, RequestDataAccessScope},
 };
 
@@ -171,7 +171,8 @@ impl JsRuntimePool {
         pool_size: usize,
         env_vars: Option<FxHashMap<String, String>>,
     ) -> Result<Arc<Self>, RariError> {
-        Self::with_strategy(pool_size, env_vars, Arc::new(RoundRobinStrategy))
+        let heap_limit = js_heap_limit_from_env()?;
+        Self::with_heap_limit(pool_size, env_vars, heap_limit)
     }
 
     pub fn with_strategy(
@@ -195,9 +196,43 @@ impl JsRuntimePool {
         timeout_ms: u64,
         heal_after_ms: u64,
     ) -> Result<Arc<Self>, RariError> {
+        let heap_limit = js_heap_limit_from_env()?;
+        Self::with_heap_limit_and_strategy(
+            pool_size,
+            env_vars,
+            strategy,
+            timeout_ms,
+            heal_after_ms,
+            heap_limit,
+        )
+    }
+
+    pub(crate) fn with_heap_limit(
+        pool_size: usize,
+        env_vars: Option<FxHashMap<String, String>>,
+        heap_limit: Option<JsHeapLimit>,
+    ) -> Result<Arc<Self>, RariError> {
+        Self::with_heap_limit_and_strategy(
+            pool_size,
+            env_vars,
+            Arc::new(RoundRobinStrategy),
+            timeout_ms_from_env(),
+            DEFAULT_HEAL_AFTER_MS,
+            heap_limit,
+        )
+    }
+
+    fn with_heap_limit_and_strategy(
+        pool_size: usize,
+        env_vars: Option<FxHashMap<String, String>>,
+        strategy: Arc<dyn PickStrategy>,
+        timeout_ms: u64,
+        heal_after_ms: u64,
+        heap_limit: Option<JsHeapLimit>,
+    ) -> Result<Arc<Self>, RariError> {
         let profile_config = cpu_profiler::config_from_env();
         let runtime_factory =
-            runtime_factory_with_profile_config(env_vars, profile_config, pool_size);
+            runtime_factory_with_profile_config(env_vars, profile_config, pool_size, heap_limit);
         Self::with_runtime_factory(pool_size, strategy, timeout_ms, heal_after_ms, runtime_factory)
     }
 
@@ -265,6 +300,16 @@ impl JsRuntimePool {
 
     pub fn runtime_at(&self, idx: usize) -> Option<Arc<dyn JsRuntimeInterface>> {
         self.runtimes.get(idx).map(|slot| Arc::clone(&slot.read()))
+    }
+
+    pub fn v8_heap_metrics(&self) -> Vec<(usize, V8HeapMetrics)> {
+        self.runtimes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, runtime)| {
+                runtime.read().v8_heap_metrics().map(|metrics| (idx, metrics))
+            })
+            .collect()
     }
 
     fn replace_runtime_at(&self, idx: usize, runtime: Arc<dyn JsRuntimeInterface>) -> bool {
@@ -889,6 +934,7 @@ fn runtime_factory_with_profile_config(
     env_vars: Option<FxHashMap<String, String>>,
     profile_config: Option<cpu_profiler::CpuProfileConfig>,
     pool_size: usize,
+    heap_limit: Option<JsHeapLimit>,
 ) -> RuntimeFactory {
     // Allocate one unique retention group per slot and keep it in the factory for rebuilds.
     let profile_group_ids: Vec<_> = if profile_config.is_some() {
@@ -899,6 +945,7 @@ fn runtime_factory_with_profile_config(
     Arc::new(move |slot_index| {
         Arc::new(RariRuntime::new_with_profile_config(
             env_vars.clone(),
+            heap_limit,
             profile_group_ids[slot_index],
             profile_config.clone(),
         )) as Arc<dyn JsRuntimeInterface>

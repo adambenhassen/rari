@@ -33,7 +33,7 @@ use crate::server::profiling::{
 use crate::{
     RscHtmlRenderer, RscRenderer,
     rendering::{base::ResourceLimits, layout::LayoutRenderer},
-    runtime::{JsExecutionRuntime, factory::mark_server_shutdown_after},
+    runtime::{JsExecutionRuntime, factory::mark_server_shutdown_after, js_heap_limit_from_env},
     server::{
         actions::{handle_page_server_action, handle_server_action},
         cache::{handler::CacheHandlerRegistry, response, warmup},
@@ -277,6 +277,9 @@ impl Server {
                     Arc::clone(&warmup_runtime),
                     warmup_state.config.public_dir().clone(),
                 ));
+                warmup_state
+                    .warmup_generations
+                    .set_runtime_for_metrics(Arc::clone(&warmup_runtime));
                 let warmup_renderer = Arc::new(Mutex::new(warmup_renderer));
                 let renderer_for_hook = Arc::downgrade(&warmup_renderer);
                 warmup_runtime.set_post_rebuild_hook(Arc::new(move |_idx, slot_runtime| {
@@ -350,8 +353,10 @@ impl Server {
             max_script_execution_time_ms: config.rsc.script_execution_timeout_ms,
             ..ResourceLimits::default()
         };
+        let _validated_heap_limit = js_heap_limit_from_env()?;
         let env_vars: rustc_hash::FxHashMap<String, String> = env::vars().collect();
-        let js_runtime = Arc::new(JsExecutionRuntime::with_pool_size(Some(env_vars), pool_size));
+        let js_runtime =
+            Arc::new(JsExecutionRuntime::try_with_pool_size(Some(env_vars), pool_size)?);
         js_runtime.set_setup_mode(true);
         let mut renderer =
             RscRenderer::with_resource_limits(Arc::clone(&js_runtime), resource_limits);

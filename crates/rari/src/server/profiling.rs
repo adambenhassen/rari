@@ -21,7 +21,10 @@ use tokio::{
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-use crate::server::{host::types::ServerState, metrics_http::render_prometheus};
+use crate::{
+    runtime::factory::V8HeapMetrics,
+    server::{host::types::ServerState, metrics_http::render_prometheus},
+};
 
 #[derive(Debug)]
 enum HeapDumpError {
@@ -459,6 +462,72 @@ fn heap_dump_authorization_error(headers: &HeaderMap, token: Option<&str>) -> Op
     }
 }
 
+fn append_v8_heap_metrics(
+    output: &mut String,
+    runtimes: &[(usize, V8HeapMetrics)],
+    warmup_runtimes: Option<&[(usize, V8HeapMetrics)]>,
+) {
+    if runtimes.is_empty() && warmup_runtimes.is_none_or(<[(usize, V8HeapMetrics)]>::is_empty) {
+        return;
+    }
+
+    for (name, metric_type) in [
+        ("rari_v8_heap_used_bytes", "gauge"),
+        ("rari_v8_heap_committed_bytes", "gauge"),
+        ("rari_v8_heap_limit_bytes", "gauge"),
+        ("rari_v8_external_memory_bytes", "gauge"),
+        ("rari_v8_gc_count_total", "counter"),
+        ("rari_v8_gc_pause_seconds_total", "counter"),
+    ] {
+        let _ = writeln!(output, "# TYPE {name} {metric_type}");
+    }
+
+    append_v8_heap_metrics_for_pool(output, "", runtimes);
+    if let Some(warmup_runtimes) = warmup_runtimes {
+        append_v8_heap_metrics_for_pool(output, "warmup-", warmup_runtimes);
+    }
+}
+
+fn append_v8_heap_metrics_for_pool(
+    output: &mut String,
+    pool_prefix: &str,
+    runtimes: &[(usize, V8HeapMetrics)],
+) {
+    for (pool, metrics) in runtimes {
+        let _ = writeln!(
+            output,
+            "rari_v8_heap_used_bytes{{pool=\"{pool_prefix}{pool}\"}} {}",
+            metrics.used_bytes
+        );
+        let _ = writeln!(
+            output,
+            "rari_v8_heap_committed_bytes{{pool=\"{pool_prefix}{pool}\"}} {}",
+            metrics.committed_bytes
+        );
+        let _ = writeln!(
+            output,
+            "rari_v8_heap_limit_bytes{{pool=\"{pool_prefix}{pool}\"}} {}",
+            metrics.limit_bytes
+        );
+        let _ = writeln!(
+            output,
+            "rari_v8_external_memory_bytes{{pool=\"{pool_prefix}{pool}\"}} {}",
+            metrics.external_bytes
+        );
+        let _ = writeln!(
+            output,
+            "rari_v8_gc_count_total{{pool=\"{pool_prefix}{pool}\"}} {}",
+            metrics.gc_count
+        );
+        #[expect(clippy::cast_precision_loss, reason = "Prometheus GC pause totals are seconds")]
+        let gc_pause_seconds = metrics.gc_pause_nanos as f64 / 1_000_000_000.0;
+        let _ = writeln!(
+            output,
+            "rari_v8_gc_pause_seconds_total{{pool=\"{pool_prefix}{pool}\"}} {gc_pause_seconds}"
+        );
+    }
+}
+
 pub async fn metrics_handler(State(state): State<ServerState>) -> impl IntoResponse {
     if let Err(error) = epoch::advance() {
         tracing::warn!(%error, "Failed to advance jemalloc epoch; allocator metrics are unavailable, verify jemalloc configuration");
@@ -490,6 +559,11 @@ pub async fn metrics_handler(State(state): State<ServerState>) -> impl IntoRespo
             }
         }
     }
+
+    let request_metrics = state.js_runtime.v8_heap_metrics();
+    let warmup_metrics =
+        state.warmup_generations.runtime_for_metrics().map(|runtime| runtime.v8_heap_metrics());
+    append_v8_heap_metrics(&mut body, &request_metrics, warmup_metrics.as_deref());
 
     let response_cache = state.response_cache.get_metrics();
     let _ = write!(
@@ -534,6 +608,64 @@ mod tests {
     use tokio_tungstenite::{accept_async, tungstenite::Message};
 
     use super::*;
+
+    #[test]
+    fn v8_heap_metrics_export_each_pool_runtime() {
+        let metrics = vec![
+            (
+                0,
+                V8HeapMetrics {
+                    used_bytes: 10,
+                    committed_bytes: 20,
+                    limit_bytes: 30,
+                    external_bytes: 40,
+                    gc_count: 2,
+                    gc_pause_nanos: 1_500_000_000,
+                },
+            ),
+            (1, V8HeapMetrics { used_bytes: 50, limit_bytes: 60, ..V8HeapMetrics::default() }),
+        ];
+        let warmup_metrics = vec![(
+            0,
+            V8HeapMetrics {
+                used_bytes: 70,
+                committed_bytes: 80,
+                limit_bytes: 90,
+                external_bytes: 100,
+                gc_count: 3,
+                gc_pause_nanos: 2_500_000_000,
+            },
+        )];
+        let mut output = String::new();
+
+        append_v8_heap_metrics(&mut output, &metrics, Some(&warmup_metrics));
+
+        assert!(output.contains("# TYPE rari_v8_heap_used_bytes gauge"));
+        assert!(output.contains("rari_v8_heap_used_bytes{pool=\"0\"} 10"));
+        assert!(output.contains("rari_v8_heap_limit_bytes{pool=\"1\"} 60"));
+        assert!(output.contains("rari_v8_gc_count_total{pool=\"0\"} 2"));
+        assert!(output.contains("rari_v8_gc_pause_seconds_total{pool=\"0\"} 1.5"));
+        for metric in [
+            "rari_v8_heap_used_bytes",
+            "rari_v8_heap_committed_bytes",
+            "rari_v8_heap_limit_bytes",
+            "rari_v8_external_memory_bytes",
+            "rari_v8_gc_count_total",
+            "rari_v8_gc_pause_seconds_total",
+        ] {
+            assert!(
+                output.contains(&format!("{metric}{{pool=\"warmup-0\"}}")),
+                "warmup pool did not export {metric}:\n{output}",
+            );
+        }
+
+        let mut finished_output = String::new();
+        append_v8_heap_metrics(&mut finished_output, &metrics, None);
+        assert!(
+            !finished_output.contains("pool=\"warmup-0\""),
+            "warmup series remained after the pool finished: {finished_output}",
+        );
+    }
 
     fn assert_denied(response: &Response, status: StatusCode) {
         assert_eq!(response.status(), status);

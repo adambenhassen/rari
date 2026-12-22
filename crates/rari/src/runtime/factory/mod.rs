@@ -1,6 +1,7 @@
 pub(crate) mod component_ops;
 mod create_params;
 mod executor;
+mod heap_metrics;
 mod interface;
 pub mod pool;
 mod runtime;
@@ -11,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 #[cfg(test)]
 use std::{cell::Cell, thread_local};
 
-pub use interface::JsRuntimeInterface;
+pub use interface::{JsRuntimeInterface, V8HeapMetrics};
 pub use pool::{
     JsRuntimePool, LeasedRequestRuntime, PooledRuntime, PostRebuildHook, StreamingSlotGuard,
 };

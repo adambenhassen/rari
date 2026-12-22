@@ -170,6 +170,15 @@ jobs:
       - name: Clean Clippy artifacts before Rust tests
         run: cargo clean
 
+      - name: Build Rust binary for CLI wrapper tests
+        run: |
+          set -euo pipefail
+          cargo build -p rari --bin rari --all-features
+          install -D target/debug/rari packages/rari-linux-x64/bin/rari
+        env:
+          CARGO_BUILD_JOBS: '1'
+          RUSTFLAGS: -C link-arg=-fuse-ld=mold
+
       - name: Test Rust
         run: cargo test -p rari --all-features
         env:

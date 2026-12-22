@@ -25,12 +25,13 @@ use tokio::{
 
 use crate::{
     runtime::{
-        cpu_profiler,
+        JsHeapLimit, cpu_profiler,
         factory::{
             component_ops::pending_component_id,
             executor::{self, execute_script},
+            heap_metrics::V8HeapMetricsState,
             interface::{AsyncBatchResult, JsRuntimeInterface, QueueStreamingScriptFuture},
-            runtime_builder::build_js_runtime,
+            runtime_builder::build_js_runtime_with_heap_limit,
             utils::{
                 self,
                 constants::{
@@ -42,6 +43,7 @@ use crate::{
                 v8::{get_module_namespace_as_json, v8_to_json},
             },
         },
+        js_heap_limit_from_env,
         module_loader::RariModuleLoader,
         ops::{RequestContextStore, StreamOpState},
     },
@@ -178,6 +180,7 @@ enum JsRequest {
 pub struct RariRuntime {
     request_sender: mpsc::Sender<JsRequest>,
     priority_sender: mpsc::Sender<JsRequest>,
+    heap_metrics: Arc<V8HeapMetricsState>,
     _profiled_thread: Option<Arc<ProfiledRuntimeThread>>,
 }
 
@@ -497,8 +500,14 @@ impl RariRuntime {
     }
 
     pub fn new(env_vars: Option<FxHashMap<String, String>>) -> Self {
+        #[expect(
+            clippy::expect_used,
+            reason = "Invalid heap configuration must refuse runtime startup"
+        )]
+        let heap_limit = js_heap_limit_from_env().expect("invalid RARI_JS_HEAP_LIMIT_MB");
         Self::new_with_profile_config(
             env_vars,
+            heap_limit,
             cpu_profiler::next_profile_group_id(),
             cpu_profiler::config_from_env(),
         )
@@ -507,9 +516,12 @@ impl RariRuntime {
     #[expect(clippy::too_many_lines)]
     pub(super) fn new_with_profile_config(
         env_vars: Option<FxHashMap<String, String>>,
+        heap_limit: Option<JsHeapLimit>,
         profile_group_id: usize,
         profile_config: Option<cpu_profiler::CpuProfileConfig>,
     ) -> Self {
+        let heap_metrics = Arc::new(V8HeapMetricsState::default());
+        let thread_heap_metrics = Arc::clone(&heap_metrics);
         let (request_sender, mut request_receiver) = mpsc::channel(CHANNEL_CAPACITY);
         let (priority_sender, mut priority_receiver) = mpsc::channel(CHANNEL_CAPACITY);
         let profile_rotation_interval =
@@ -531,21 +543,34 @@ impl RariRuntime {
             runtime.block_on(async {
                 let mut profile_shutdown_deadline = None;
                 loop {
-                    let Ok((mut js_runtime, module_loader)) = build_js_runtime(env_vars.clone())
-                    else {
-                        let should_stop = if let Some(receiver) = shutdown_receiver.as_mut() {
-                            tokio::select! {
-                                _ = receiver.recv() => true,
-                                () = time::sleep(Duration::from_millis(RUNTIME_RESTART_DELAY_MS)) => false,
+                    let (mut js_runtime, module_loader) = match build_js_runtime_with_heap_limit(
+                        env_vars.clone(),
+                        heap_limit,
+                        Arc::clone(&thread_heap_metrics),
+                    ) {
+                        Ok(runtime) => runtime,
+                        Err(error) => {
+                            let heap_limit_description = heap_limit.map_or_else(
+                                || "unset".to_string(),
+                                |limit| format!("{} MiB", limit.mebibytes()),
+                            );
+                            eprintln!(
+                                "[rari] Failed to build JS runtime (RARI_JS_HEAP_LIMIT_MB={heap_limit_description}): {error}"
+                            );
+                            let should_stop = if let Some(receiver) = shutdown_receiver.as_mut() {
+                                tokio::select! {
+                                    _ = receiver.recv() => true,
+                                    () = time::sleep(Duration::from_millis(RUNTIME_RESTART_DELAY_MS)) => false,
+                                }
+                            } else {
+                                time::sleep(Duration::from_millis(RUNTIME_RESTART_DELAY_MS)).await;
+                                false
+                            };
+                            if should_stop {
+                                break;
                             }
-                        } else {
-                            time::sleep(Duration::from_millis(RUNTIME_RESTART_DELAY_MS)).await;
-                            false
-                        };
-                        if should_stop {
-                            break;
+                            continue;
                         }
-                        continue;
                     };
                     let mut maybe_cpu_profiler = profile_config
                         .as_ref()
@@ -834,7 +859,7 @@ impl RariRuntime {
             )
         });
 
-        Self { request_sender, priority_sender, _profiled_thread: profiled_thread }
+        Self { request_sender, priority_sender, heap_metrics, _profiled_thread: profiled_thread }
     }
 }
 
@@ -1647,6 +1672,10 @@ fn extract_component_id_from_specifier(specifier: &str) -> String {
 }
 
 impl JsRuntimeInterface for RariRuntime {
+    fn v8_heap_metrics(&self) -> Option<super::interface::V8HeapMetrics> {
+        self.heap_metrics.snapshot()
+    }
+
     fn execute_script(
         &self,
         script_name: String,
@@ -2201,6 +2230,7 @@ mod tests {
         let runtime = RariRuntime {
             request_sender,
             priority_sender,
+            heap_metrics: Arc::new(super::V8HeapMetricsState::default()),
             _profiled_thread: Some(profiled_thread),
         };
         let started_at = super::Instant::now();

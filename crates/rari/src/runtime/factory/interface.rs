@@ -6,6 +6,17 @@ use tokio::sync::{mpsc, mpsc::Sender};
 
 use crate::server::middleware::request_context::{RequestContext, RequestDataAccessScope};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct V8HeapMetrics {
+    pub used_bytes: usize,
+    pub committed_bytes: usize,
+    pub limit_bytes: usize,
+    pub external_bytes: usize,
+    pub gc_count: u64,
+    pub gc_pause_nanos: u64,
+}
+
 pub type BatchResultReceiver = mpsc::UnboundedReceiver<(usize, Result<Value, RariError>)>;
 pub type AsyncBatchResult = Pin<Box<dyn Future<Output = BatchResultReceiver> + Send>>;
 pub type StreamingCompletionFuture = Pin<Box<dyn Future<Output = Result<(), RariError>> + Send>>;
@@ -13,6 +24,10 @@ pub type QueueStreamingScriptFuture =
     Pin<Box<dyn Future<Output = Result<StreamingCompletionFuture, RariError>> + Send>>;
 
 pub trait JsRuntimeInterface: Send + Sync {
+    fn v8_heap_metrics(&self) -> Option<V8HeapMetrics> {
+        None
+    }
+
     fn execute_script(
         &self,
         script_name: String,
