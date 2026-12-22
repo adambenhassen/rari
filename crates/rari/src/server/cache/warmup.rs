@@ -302,6 +302,7 @@ async fn warm_route(
         .render_route_with_streaming(
             &route_match,
             &context,
+            state.config.get_cache_control_for_route(&context.pathname),
             Some(Arc::clone(&request_context)),
             false,
             None,
@@ -567,6 +568,7 @@ fn create_warmup_context(route_match: &AppRouteMatch) -> LayoutRenderContext {
 #[cfg(test)]
 mod tests {
     use std::{
+        fs, io,
         path::PathBuf,
         sync::{
             Arc,
@@ -611,6 +613,18 @@ mod tests {
             routing::app::handle_app_route,
         },
     };
+
+    struct TestModuleCleanup(PathBuf);
+
+    impl Drop for TestModuleCleanup {
+        fn drop(&mut self) {
+            if let Err(error) = fs::remove_file(&self.0)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                tracing::error!(path = %self.0.display(), %error, "failed to remove test page module");
+            }
+        }
+    }
 
     #[derive(Debug, Default)]
     struct DelayedCacheHandler {
@@ -724,6 +738,103 @@ mod tests {
             cache_registry: Arc::new(CacheHandlerRegistry::default_with_memory()),
             image_handler: Arc::new(MemoryCacheHandler::default()),
         }
+    }
+
+    #[tokio::test]
+    async fn headerless_rsc_entries_are_hits_only_for_public_routes() -> Result<(), String> {
+        use axum::{body::to_bytes, http::Uri};
+        use tokio::fs;
+
+        use crate::{
+            rendering::layout::{component_dist_path, create_component_id},
+            server::routing::app_router::{AppRouteEntry, AppRouteManifest, AppRouter},
+        };
+
+        let mut state = test_server_state(
+            Arc::default(),
+            Arc::new(StaticFastCache::new()),
+            Arc::new(ResponseCache::new(CacheConfig::default())),
+        );
+        let file = "__headerless_rsc/page.tsx";
+        let module = component_dist_path(&state.project_root.join("dist/server"), file);
+        let _module_cleanup = TestModuleCleanup(module.clone());
+        let module_dir = module
+            .parent()
+            .ok_or_else(|| format!("module {} has no parent directory", module.display()))?;
+        fs::create_dir_all(module_dir)
+            .await
+            .map_err(|error| format!("create module directory: {error}"))?;
+        // Metadata imports the page module, while the RSC composer resolves its global binding.
+        let page = "function Page() { return 'fresh RSC render' }";
+        fs::write(&module, format!("export default {page}"))
+            .await
+            .map_err(|error| format!("write page module: {error}"))?;
+        let id = create_component_id(file);
+        state
+            .js_runtime
+            .broadcast_script("register_test_page", &format!("globalThis['{id}'] = {page}; true"))
+            .await
+            .map_err(|error| format!("register RSC page: {error}"))?;
+
+        let public = "/__headerless_rsc/public";
+        let private = "/__headerless_rsc/private";
+        let routes = &mut Arc::make_mut(&mut state.config).caching.routes;
+        routes.insert("/__headerless_rsc/*".to_string(), "private, max-age=60".to_string());
+        routes.insert(public.to_string(), "public, max-age=60".to_string());
+        state.app_router = Some(Arc::new(AppRouter::new(AppRouteManifest {
+            routes: [public, private]
+                .into_iter()
+                .map(|path| AppRouteEntry {
+                    path: path.to_string(),
+                    file_path: file.to_string(),
+                    component_id: None,
+                    css: Vec::new(),
+                    segments: Vec::new(),
+                    params: Vec::new(),
+                    is_dynamic: false,
+                    static_params: None,
+                })
+                .collect(),
+            layouts: Vec::new(),
+            loading: Vec::new(),
+            errors: Vec::new(),
+            not_found: Vec::new(),
+            templates: Vec::new(),
+            generated: "test".to_string(),
+        })));
+
+        for path in [public, private] {
+            let key = ResponseCache::generate_cache_key_with_mode(path, None, Some("rsc"), None);
+            let mut entry = test_cached_response("seeded RSC");
+            entry.metadata.has_page_data = false;
+            entry.metadata.has_dynamic_metadata = false;
+            state.response_cache.set(key, entry).await;
+
+            let mut headers = HeaderMap::new();
+            headers.insert("accept", HeaderValue::from_static("text/x-component"));
+            let response = handle_app_route(
+                State(state.clone()),
+                Uri::from_static(path),
+                Query(FxHashMap::default()),
+                headers,
+            )
+            .await
+            .map_err(|error| format!("handle RSC navigation: {error}"))?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["x-cache"], if path == public { "HIT" } else { "MISS" });
+            if path == private {
+                assert_eq!(response.headers()["cache-control"], "private, max-age=60");
+            }
+            let body = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .map_err(|error| format!("read RSC response body: {error}"))?;
+            if path == public {
+                assert_eq!(body, "seeded RSC");
+            } else {
+                assert!(String::from_utf8_lossy(&body).contains("fresh RSC render"));
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

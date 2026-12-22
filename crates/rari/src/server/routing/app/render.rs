@@ -332,6 +332,7 @@ pub async fn render_rsc_navigation_streaming(
         .render_route_with_streaming(
             &route_match,
             &context,
+            state.config.get_cache_control_for_route(&context.pathname),
             Some(Arc::clone(&request_context)),
             true,
             None,
@@ -354,6 +355,7 @@ pub async fn render_rsc_navigation_streaming(
                     .render_route_with_streaming(
                         &route_match,
                         &context,
+                        state.config.get_cache_control_for_route(&context.pathname),
                         Some(Arc::clone(&request_context)),
                         true,
                         None,
@@ -763,6 +765,7 @@ pub async fn render_synchronous(
         .render_route_with_streaming(
             &route_match,
             &context,
+            state.config.get_cache_control_for_route(&context.pathname),
             Some(Arc::clone(&request_context)),
             false,
             None,
@@ -785,6 +788,7 @@ pub async fn render_synchronous(
                     .render_route_with_streaming(
                         &route_match,
                         &context,
+                        state.config.get_cache_control_for_route(&context.pathname),
                         Some(Arc::clone(&request_context)),
                         false,
                         None,
@@ -949,6 +953,7 @@ pub async fn render_streaming_with_layout(
         .render_route_with_streaming(
             &route_match,
             &context,
+            state.config.get_cache_control_for_route(&context.pathname),
             Some(Arc::clone(&request_context)),
             false,
             metadata_rx,

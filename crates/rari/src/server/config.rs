@@ -5,6 +5,7 @@ use std::{
     env,
     fmt::{self, Display, Formatter},
     fs,
+    ops::Deref,
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -381,7 +382,9 @@ impl RoutePattern {
     fn matches(&self, path: &str) -> bool {
         match self {
             Self::Exact(pattern) => pattern == path,
-            Self::Prefix(prefix) => path == prefix || path.starts_with(&format!("{prefix}/")),
+            Self::Prefix(prefix) => path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')),
             Self::Regex(regex) => regex.is_match(path),
         }
     }
@@ -390,21 +393,44 @@ impl RoutePattern {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct CacheControlConfig {
-    pub routes: FxHashMap<String, String>,
+    pub routes: CacheControlRoutes,
     pub static_files: String,
     pub server_components: String,
 }
 
-#[derive(Debug, Clone)]
-struct CompiledCacheControlConfig {
-    routes: Vec<(RoutePattern, String)>,
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+#[non_exhaustive]
+pub struct CacheControlRoutes {
+    rules: FxHashMap<String, String>,
+    #[serde(skip)]
+    patterns: OnceLock<Vec<(RoutePattern, String)>>,
 }
 
-impl From<&CacheControlConfig> for CompiledCacheControlConfig {
-    fn from(config: &CacheControlConfig) -> Self {
-        let mut routes: Vec<(RoutePattern, String)> = config
-            .routes
+impl Deref for CacheControlRoutes {
+    type Target = FxHashMap<String, String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rules
+    }
+}
+
+impl CacheControlRoutes {
+    pub fn insert(&mut self, pattern: String, cache_control: String) -> Option<String> {
+        self.patterns = OnceLock::new();
+        self.rules.insert(pattern, cache_control)
+    }
+
+    pub fn remove(&mut self, pattern: &str) -> Option<String> {
+        self.patterns = OnceLock::new();
+        self.rules.remove(pattern)
+    }
+
+    fn compile_patterns(&self) -> Vec<(RoutePattern, String)> {
+        let mut routes: Vec<_> = self
+            .rules
             .iter()
+            .filter(|(pattern, _)| pattern.contains('*'))
             .map(|(pattern, cache_control)| {
                 (RoutePattern::from_pattern(pattern), cache_control.clone())
             })
@@ -428,14 +454,25 @@ impl From<&CacheControlConfig> for CompiledCacheControlConfig {
             }
         });
 
-        Self { routes }
+        routes
+    }
+
+    fn lookup(&self, path: &str) -> Option<&str> {
+        if let Some(policy) = self.rules.get(path) {
+            return Some(policy);
+        }
+        self.patterns
+            .get_or_init(|| self.compile_patterns())
+            .iter()
+            .find(|(pattern, _)| pattern.matches(path))
+            .map(|(_, policy)| policy.as_str())
     }
 }
 
 impl Default for CacheControlConfig {
     fn default() -> Self {
         Self {
-            routes: FxHashMap::default(),
+            routes: CacheControlRoutes::default(),
             static_files: "public, max-age=31536000, immutable".to_string(),
             server_components: "public, max-age=31536000, stale-while-revalidate=86400".to_string(),
         }
@@ -1061,23 +1098,7 @@ impl Config {
     }
 
     pub fn get_cache_control_for_route(&self, path: &str) -> &str {
-        if let Some(cache_control) = self.caching.routes.get(path) {
-            return cache_control;
-        }
-
-        let compiled = CompiledCacheControlConfig::from(&self.caching);
-
-        for (pattern, cache_control) in &compiled.routes {
-            if pattern.matches(path) {
-                for orig_cache_control in self.caching.routes.values() {
-                    if orig_cache_control == cache_control {
-                        return orig_cache_control;
-                    }
-                }
-            }
-        }
-
-        &self.caching.server_components
+        self.caching.routes.lookup(path).unwrap_or(&self.caching.server_components)
     }
 
     pub fn csp_config(&self) -> CspConfig {
@@ -1238,6 +1259,25 @@ mod tests {
     }
 
     #[test]
+    fn test_cache_control_wildcards_follow_route_changes() {
+        let mut config = Config::default();
+        config.caching.routes.insert("/shop/*/price".to_string(), "public".to_string());
+        assert_eq!(config.get_cache_control_for_route("/shop/a/price"), "public");
+        assert_eq!(config.get_cache_control_for_route("/shop/b/price"), "public");
+
+        let mut changed = config.clone();
+        changed.caching.routes.insert("/shop/*/price".to_string(), "private".to_string());
+        assert_eq!(changed.get_cache_control_for_route("/shop/a/price"), "private");
+        assert_eq!(config.get_cache_control_for_route("/shop/a/price"), "public");
+        changed.caching.routes.insert("/shop/*".to_string(), "no-cache".to_string());
+        changed.caching.routes.insert("/shop/a/*".to_string(), "no-store".to_string());
+        assert_eq!(changed.get_cache_control_for_route("/shop/a/price"), "no-store");
+        assert_eq!(changed.get_cache_control_for_route("/shop/b/price"), "no-cache");
+        changed.caching.routes.remove("/shop/a/*");
+        assert_eq!(changed.get_cache_control_for_route("/shop/a/price"), "no-cache");
+    }
+
+    #[test]
     fn test_cache_control_default_fallback() {
         let config = Config::default();
 
@@ -1285,7 +1325,7 @@ mod tests {
 
     #[test]
     fn test_cache_config_serialization() {
-        let mut routes = FxHashMap::default();
+        let mut routes = CacheControlRoutes::default();
         routes.insert("/api/*".to_string(), "no-cache".to_string());
         routes.insert("/blog/*".to_string(), "public, max-age=3600".to_string());
 
@@ -1295,12 +1335,16 @@ mod tests {
             server_components: "no-cache".to_string(),
         };
 
+        assert_eq!(cache_config.routes.lookup("/api/users"), Some("no-cache"));
         let serialized = serde_json::to_string(&cache_config).unwrap();
+        let json: Value = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(json["routes"]["/api/*"], "no-cache");
         let deserialized: CacheControlConfig = serde_json::from_str(&serialized).unwrap();
 
         assert_eq!(cache_config.static_files, deserialized.static_files);
         assert_eq!(cache_config.server_components, deserialized.server_components);
         assert_eq!(cache_config.routes.len(), deserialized.routes.len());
+        assert_eq!(deserialized.routes.lookup("/blog/post"), Some("public, max-age=3600"));
     }
 
     #[test]

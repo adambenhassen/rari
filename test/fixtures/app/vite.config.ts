@@ -10,6 +10,8 @@ export default defineConfig({
     rari({
       cacheControl: {
         routes: {
+          '/p': 'private, max-age=3600',
+          '/p-streaming': 'private, max-age=3600',
           '/headers-test': 'no-store',
           '/use-cache-revalidate': 'no-store',
           '/server-response': 'public, max-age=60',

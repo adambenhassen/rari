@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, header::CACHE_CONTROL};
 use bytes::Bytes;
 use dashmap::{DashMap, mapref::entry::Entry};
 use parking_lot::Mutex;
@@ -49,8 +49,8 @@ impl PrebuiltResponse {
         !self.has_page_data && self.request_data_check == RequestDataCheck::NotRequired
     }
 
-    fn is_fresh(&self) -> bool {
-        match RouteCachePolicy::max_age_from_cache_control(&self.cache_control) {
+    fn is_fresh(&self, cache_control: ParsedCacheControl) -> bool {
+        match cache_control.max_age() {
             Some(secs) => self.cached_at.elapsed() < Duration::from_secs(secs),
             None => true,
         }
@@ -194,8 +194,21 @@ pub struct CachedResponse {
 
 impl CachedResponse {
     pub fn is_valid(&self) -> bool {
-        let elapsed = self.metadata.cached_at.elapsed().as_secs();
-        elapsed < self.metadata.ttl
+        self.is_valid_for(None)
+    }
+
+    fn is_valid_for(&self, key: Option<&str>) -> bool {
+        if self.metadata.cached_at.elapsed().as_secs() >= self.metadata.ttl {
+            return false;
+        }
+        let Some(reason) = header_cache_rejection(&self.headers) else {
+            return true;
+        };
+        if let Some(key) = key {
+            let key = key.split_once('?').map_or(key, |(path, _)| path);
+            tracing::debug!(%key, reason, "evicting response rejected by Cache-Control");
+        }
+        false
     }
 
     pub fn get_compressed(&self, encoding: &CompressionEncoding) -> Option<&Bytes> {
@@ -265,7 +278,11 @@ impl StaticFastCache {
 
     pub fn get(&self, key: &str) -> Option<Arc<PrebuiltResponse>> {
         let entry = self.map.get(key)?;
-        if entry.value().is_fresh() {
+        let can_serve =
+            ParsedCacheControl::parse(&entry.value().cache_control).is_some_and(|cache_control| {
+                cache_control.allows_shared_cache() && entry.value().is_fresh(cache_control)
+            });
+        if can_serve {
             return Some(Arc::clone(entry.value()));
         }
         let observed = Arc::clone(entry.value());
@@ -343,7 +360,7 @@ pub fn insert_static_fast_cache(
     value: Arc<PrebuiltResponse>,
     max_entries: usize,
 ) {
-    if max_entries == 0 {
+    if max_entries == 0 || !allows_shared_cache(&value.cache_control) {
         return;
     }
 
@@ -470,6 +487,181 @@ impl Default for RouteCachePolicy {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CacheDirective<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) value: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ParsedCacheControl {
+    rejection: Option<&'static str>,
+    max_age: Option<u64>,
+    s_maxage: Option<u64>,
+}
+
+impl ParsedCacheControl {
+    fn parse(cache_control: &str) -> Option<Self> {
+        let mut policy = Self::default();
+        scan_cache_control_directives(cache_control, |directive| {
+            if policy.rejection.is_none() {
+                policy.rejection = if directive.name.eq_ignore_ascii_case("private") {
+                    Some("private")
+                } else if directive.name.eq_ignore_ascii_case("no-store") {
+                    Some("no-store")
+                } else if directive.name.eq_ignore_ascii_case("no-cache") {
+                    Some("no-cache")
+                } else {
+                    None
+                };
+            }
+
+            if directive.name.eq_ignore_ascii_case("s-maxage") && policy.s_maxage.is_none() {
+                policy.s_maxage = directive.value.and_then(|value| value.parse().ok());
+            } else if directive.name.eq_ignore_ascii_case("max-age") && policy.max_age.is_none() {
+                policy.max_age = directive.value.and_then(|value| value.parse().ok());
+            }
+        })?;
+        Some(policy)
+    }
+
+    fn allows_shared_cache(self) -> bool {
+        self.rejection.is_none()
+    }
+
+    fn max_age(self) -> Option<u64> {
+        self.s_maxage.or(self.max_age)
+    }
+}
+
+fn is_token_byte(byte: u8) -> bool {
+    matches!(
+        byte,
+        0x21 | 0x23..=0x27 | 0x2a..=0x2b | 0x2d..=0x2e | 0x30..=0x39
+            | 0x41..=0x5a | 0x5e..=0x60 | 0x61..=0x7a | 0x7c | 0x7e
+    )
+}
+
+fn skip_ows(bytes: &[u8], position: &mut usize) {
+    while bytes.get(*position).is_some_and(|byte| *byte == b' ' || *byte == b'\t') {
+        *position += 1;
+    }
+}
+
+fn is_quoted_text_byte(byte: u8) -> bool {
+    byte == b'\t'
+        || byte == b' '
+        || byte == b'!'
+        || (0x23..=0x5b).contains(&byte)
+        || (0x5d..=0x7e).contains(&byte)
+}
+
+fn is_quoted_pair_byte(byte: u8) -> bool {
+    byte == b'\t' || byte == b' ' || (0x21..=0x7e).contains(&byte)
+}
+
+fn parse_cache_control_directive<'a>(
+    cache_control: &'a str,
+    position: &mut usize,
+) -> Option<CacheDirective<'a>> {
+    let bytes = cache_control.as_bytes();
+    let name_start = *position;
+    while bytes.get(*position).is_some_and(|byte| is_token_byte(*byte)) {
+        *position += 1;
+    }
+    if *position == name_start {
+        return None;
+    }
+    let name = &cache_control[name_start..*position];
+
+    skip_ows(bytes, position);
+    let value = if bytes.get(*position) == Some(&b'=') {
+        *position += 1;
+        skip_ows(bytes, position);
+        let value_start = *position;
+        let value_end = match bytes.get(*position) {
+            Some(&b'"') => {
+                *position += 1;
+                loop {
+                    let byte = *bytes.get(*position)?;
+                    if byte == b'"' {
+                        *position += 1;
+                        break;
+                    }
+                    if byte == b'\\' {
+                        *position += 1;
+                        if !is_quoted_pair_byte(*bytes.get(*position)?) {
+                            return None;
+                        }
+                    } else if !is_quoted_text_byte(byte) {
+                        return None;
+                    }
+                    *position += 1;
+                }
+                *position
+            }
+            Some(byte) if is_token_byte(*byte) => {
+                while bytes.get(*position).is_some_and(|byte| is_token_byte(*byte)) {
+                    *position += 1;
+                }
+                *position
+            }
+            _ => return None,
+        };
+        Some(&cache_control[value_start..value_end])
+    } else {
+        None
+    };
+
+    Some(CacheDirective { name, value })
+}
+
+pub(crate) fn scan_cache_control_directives(
+    cache_control: &str,
+    mut inspect: impl FnMut(CacheDirective<'_>),
+) -> Option<()> {
+    if !cache_control.is_ascii() {
+        return None;
+    }
+
+    let bytes = cache_control.as_bytes();
+    let mut position = 0;
+    loop {
+        skip_ows(bytes, &mut position);
+        if position == bytes.len() {
+            break;
+        }
+        if bytes[position] == b',' {
+            position += 1;
+            continue;
+        }
+
+        inspect(parse_cache_control_directive(cache_control, &mut position)?);
+        skip_ows(bytes, &mut position);
+        match bytes.get(position) {
+            None => break,
+            Some(&b',') => position += 1,
+            Some(_) => return None,
+        }
+    }
+    Some(())
+}
+
+pub(crate) fn allows_shared_cache(cache_control: &str) -> bool {
+    ParsedCacheControl::parse(cache_control).is_some_and(ParsedCacheControl::allows_shared_cache)
+}
+
+fn cache_control_rejection(cache_control: &str) -> Option<&'static str> {
+    ParsedCacheControl::parse(cache_control).map_or(Some("unreadable"), |policy| policy.rejection)
+}
+
+fn header_cache_rejection(headers: &HeaderMap) -> Option<&'static str> {
+    headers
+        .get_all(CACHE_CONTROL)
+        .iter()
+        .find_map(|value| value.to_str().map_or(Some("unreadable"), cache_control_rejection))
+}
+
 impl RouteCachePolicy {
     pub fn new(ttl: u64, enabled: bool, tags: Vec<String>) -> Self {
         Self { ttl, enabled, tags }
@@ -490,37 +682,57 @@ impl RouteCachePolicy {
     /// means "browsers revalidate, shared caches hold for an hour", reading
     /// only `max-age` there would disable caching the route asked for.
     pub fn max_age_from_cache_control(cache_control: &str) -> Option<u64> {
-        let directive_value = |name: &str| {
-            cache_control.split(',').find_map(|directive| {
-                let (key, value) = directive.split_once('=')?;
-                if key.trim().eq_ignore_ascii_case(name) { value.trim().parse().ok() } else { None }
-            })
-        };
-        directive_value("s-maxage").or_else(|| directive_value("max-age"))
+        Self::max_age_from_fields([cache_control])
+    }
+
+    fn max_age_from_fields<'a>(fields: impl IntoIterator<Item = &'a str>) -> Option<u64> {
+        let mut max_age = None;
+        for field in fields {
+            let policy = ParsedCacheControl::parse(field)?;
+            if let Some(ttl) = policy.s_maxage {
+                return Some(ttl);
+            }
+            if max_age.is_none() {
+                max_age = policy.max_age;
+            }
+        }
+        max_age
     }
 
     pub fn from_cache_control(cache_control: &str, route_path: &str) -> Self {
         let mut policy = Self::default();
         policy.tags.push(route_path.to_string());
 
-        for directive in cache_control.split(',') {
-            let directive = directive.trim();
-
-            if directive.eq_ignore_ascii_case("no-store")
-                || directive.eq_ignore_ascii_case("no-cache")
-            {
-                policy.enabled = false;
-                return policy;
-            }
+        let Some(cache_policy) = ParsedCacheControl::parse(cache_control) else {
+            policy.enabled = false;
+            return policy;
+        };
+        if !cache_policy.allows_shared_cache() {
+            policy.enabled = false;
+            return policy;
         }
 
         // Same precedence as the fast tier's freshness check: the host is a
         // shared cache, so `s-maxage` governs its TTL when present.
-        if let Some(ttl) = Self::max_age_from_cache_control(cache_control) {
+        if let Some(ttl) = cache_policy.max_age() {
             policy.ttl = ttl;
         }
 
         policy
+    }
+
+    pub(crate) fn from_headers(headers: &HeaderMap, route_path: &str, default_ttl: u64) -> Self {
+        if !headers.contains_key(CACHE_CONTROL) {
+            return Self::new(default_ttl, true, vec![route_path.to_string()]);
+        }
+        // A quoted value must never consume directives from a separate field.
+        if let Some(reason) = header_cache_rejection(headers) {
+            tracing::debug!(key = %route_path, reason, "Cache-Control prevents response storage");
+            return Self::new(default_ttl, false, vec![route_path.to_string()]);
+        }
+        let fields = headers.get_all(CACHE_CONTROL).iter().filter_map(|value| value.to_str().ok());
+        let ttl = Self::max_age_from_fields(fields).unwrap_or_else(|| Self::default().ttl);
+        Self::new(ttl, true, vec![route_path.to_string()])
     }
 }
 
@@ -696,7 +908,7 @@ impl ResponseCache {
                 return None;
             }
         };
-        if !response.is_valid() {
+        if !response.is_valid_for(Some(key)) {
             let _ = self.handler.invalidate(&Self::ns(key)).await;
             self.resync_entry_count();
             return None;
@@ -773,7 +985,7 @@ impl ResponseCache {
             }
         };
 
-        if !response.is_valid() {
+        if !response.is_valid_for(Some(key)) {
             let _ = self.handler.invalidate(&Self::ns(key)).await;
             self.resync_entry_count();
             if track_metrics {
@@ -789,7 +1001,7 @@ impl ResponseCache {
     }
 
     pub async fn set(&self, key: String, response: CachedResponse) {
-        if !self.config.enabled {
+        if !self.config.enabled || header_cache_rejection(&response.headers).is_some() {
             return;
         }
 
@@ -842,7 +1054,10 @@ impl ResponseCache {
 
     pub async fn update_in_place(&self, key: &str, response: CachedResponse) {
         let ns_key = Self::ns(key);
-        if !self.config.enabled || self.handler.get(&ns_key).await.ok().flatten().is_none() {
+        if !self.config.enabled
+            || header_cache_rejection(&response.headers).is_some()
+            || self.handler.get(&ns_key).await.ok().flatten().is_none()
+        {
             return;
         }
 
@@ -981,7 +1196,7 @@ mod instant_serde {
 
 mod header_map_serde {
     use axum::http::{HeaderMap, HeaderName, HeaderValue};
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
     pub fn serialize<S: Serializer>(map: &HeaderMap, s: S) -> Result<S::Ok, S::Error> {
         let pairs: Vec<(String, Vec<u8>)> = map
@@ -995,11 +1210,9 @@ mod header_map_serde {
         let pairs: Vec<(String, Vec<u8>)> = Vec::deserialize(d)?;
         let mut map = HeaderMap::with_capacity(pairs.len());
         for (name, value) in pairs {
-            if let (Ok(n), Ok(v)) =
-                (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_bytes(&value))
-            {
-                map.append(n, v);
-            }
+            let name = HeaderName::from_bytes(name.as_bytes()).map_err(D::Error::custom)?;
+            let value = HeaderValue::from_bytes(&value).map_err(D::Error::custom)?;
+            map.append(name, value);
         }
         Ok(map)
     }
@@ -1014,6 +1227,7 @@ mod tests {
         time::Duration,
     };
 
+    use axum::http::HeaderValue;
     use parking_lot::Mutex as PMutex;
     use rustc_hash::FxHashMap;
     use tokio::time;
@@ -1439,6 +1653,155 @@ mod tests {
     }
 
     #[test]
+    fn closing_brace_is_not_a_cache_control_token() {
+        assert!(!RouteCachePolicy::from_cache_control("max-age=60, }", "/p").enabled);
+        assert_eq!(cache_control_rejection("public, x=a}"), Some("unreadable"));
+    }
+
+    #[test]
+    fn quote_in_unquoted_extension_rejects_cache_control_field() {
+        let value = r#"public, ext=foo"bar, private""#;
+
+        assert_eq!(cache_control_rejection(value), Some("unreadable"));
+        assert!(!RouteCachePolicy::from_cache_control(value, "/p").enabled);
+    }
+
+    #[test]
+    fn quoted_extensions_do_not_change_shared_cache_policy() {
+        for value in [
+            r#"public, max-age=120, ext="a, private, b""#,
+            r#"public, ext="a\", no-store, no-cache, s-maxage=1, b", max-age=120"#,
+            r#"public, ext="a, s-maxage=1, b\\", max-age=120"#,
+        ] {
+            let policy = RouteCachePolicy::from_cache_control(value, "/p");
+            assert!(policy.enabled, "{value}");
+            assert_eq!(policy.ttl, 120, "{value}");
+        }
+        for value in
+            [r#"public, ext="a\", b", Private="set-cookie""#, r#"public, ext="a\\", no-store"#]
+        {
+            assert!(!RouteCachePolicy::from_cache_control(value, "/p").enabled, "{value}");
+        }
+    }
+
+    #[test]
+    fn unterminated_extension_cannot_hide_a_private_field() {
+        let mut headers = HeaderMap::new();
+        headers.append(CACHE_CONTROL, HeaderValue::from_static(r#"public, ext="unfinished"#));
+        headers.append(CACHE_CONTROL, HeaderValue::from_static("private"));
+        assert!(!RouteCachePolicy::from_headers(&headers, "/p", 90).enabled);
+    }
+
+    #[test]
+    fn unterminated_extension_disables_cache_control_field() {
+        let value = r#"public, ext="unfinished, private"#;
+        assert_eq!(cache_control_rejection(value), Some("unreadable"));
+        assert!(!RouteCachePolicy::from_cache_control(value, "/p").enabled);
+
+        let mut headers = HeaderMap::new();
+        headers.append(CACHE_CONTROL, HeaderValue::from_static(value));
+        assert!(!RouteCachePolicy::from_headers(&headers, "/p", 90).enabled);
+
+        let escaped = r#"public, ext="unfinished\"#;
+        assert_eq!(cache_control_rejection(escaped), Some("unreadable"));
+        assert!(!RouteCachePolicy::from_cache_control(escaped, "/p").enabled);
+    }
+
+    #[test]
+    fn quoted_cache_control_directive_name_is_unreadable() {
+        assert!(!RouteCachePolicy::from_cache_control(r#""private""#, "/p").enabled);
+    }
+
+    #[test]
+    fn malformed_cached_header_pair_fails_deserialization() {
+        #[derive(serde::Deserialize)]
+        struct CachedHeaders {
+            #[serde(with = "super::header_map_serde")]
+            headers: HeaderMap,
+        }
+
+        let encoded = serde_json::json!({"headers": [["invalid header", b"private".to_vec()]]});
+        let result = serde_json::from_value::<CachedHeaders>(encoded);
+        assert!(
+            result.as_ref().is_err(),
+            "deserialization succeeded with {} headers",
+            result.as_ref().map_or(0, |decoded| decoded.headers.len())
+        );
+    }
+
+    #[test]
+    fn shared_cache_rejects_restricted_directives_by_name() {
+        for value in [
+            "private",
+            "Private, max-age=3600",
+            "max-age=60, private",
+            "public, PRIVATE = \"set-cookie\", s-maxage=60",
+            "No-Store",
+            "public, no-STORE=1",
+            "NO-CACHE",
+            "No-Cache=\"Authorization\"",
+            "public, x-label=é",
+        ] {
+            assert!(!RouteCachePolicy::from_cache_control(value, "/p").enabled, "{value}");
+        }
+        let public = RouteCachePolicy::from_cache_control("x-private, max-age=120", "/p");
+        assert!(public.enabled);
+        assert_eq!(public.ttl, 120);
+    }
+
+    #[tokio::test]
+    async fn shared_cache_checks_every_field_before_storing_or_reusing_responses() {
+        for (value, reason) in [
+            (HeaderValue::from_static("Private=\"set-cookie\""), "private"),
+            (HeaderValue::from_static("NO-STORE"), "no-store"),
+            (HeaderValue::from_static("no-cache=\"authorization\""), "no-cache"),
+            (HeaderValue::from_bytes(b"\xff").unwrap(), "unreadable"),
+        ] {
+            let cache = ResponseCache::new(CacheConfig::default());
+            let mut response = create_test_response("personal", 3600);
+            response
+                .headers
+                .append(CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
+            response.headers.append(CACHE_CONTROL, value);
+            assert_eq!(header_cache_rejection(&response.headers), Some(reason));
+            assert!(!RouteCachePolicy::from_headers(&response.headers, "/p", 90).enabled);
+            cache.set("/p".to_string(), response.clone()).await;
+            assert_eq!(cache.test_entry_count(), 0);
+
+            // Seed entries written before the storage check, bypassing set.
+            for key in ["candidate", "direct"] {
+                cache
+                    .handler
+                    .set(&ResponseCache::ns(key), serde_json::to_vec(&response).unwrap(), 3600)
+                    .await
+                    .unwrap();
+            }
+            assert!(cache.candidate("candidate").await.is_none());
+            assert!(cache.get("direct").await.is_none());
+
+            cache.set("/p".to_string(), create_test_response("public", 3600)).await;
+            cache.update_in_place("/p", response).await;
+            assert_eq!(cache.get("/p").await.unwrap().body, "public");
+        }
+    }
+
+    #[test]
+    fn shared_cache_uses_default_ttl_only_when_cache_control_is_absent() {
+        let mut headers = HeaderMap::new();
+        let policy = RouteCachePolicy::from_headers(&headers, "/p", 90);
+        assert!(policy.enabled);
+        assert_eq!(policy.ttl, 90);
+        headers.append(CACHE_CONTROL, HeaderValue::from_static("max-age=120"));
+        headers.append(CACHE_CONTROL, HeaderValue::from_static("public, S-MaxAge=300"));
+        let policy = RouteCachePolicy::from_headers(&headers, "/p", 90);
+        assert!(policy.enabled);
+        assert_eq!(policy.ttl, 300);
+        headers.clear();
+        headers.insert(CACHE_CONTROL, HeaderValue::from_bytes(b"\xff").unwrap());
+        assert!(!RouteCachePolicy::from_headers(&headers, "/p", 90).enabled);
+    }
+
+    #[test]
     fn test_route_cache_policy_from_cache_control() {
         let policy = RouteCachePolicy::from_cache_control("max-age=3600, public", "/test");
         assert_eq!(policy.ttl, 3600);
@@ -1811,9 +2174,11 @@ mod tests {
         assert!(cache.contains_key("/about?tab=2"));
     }
 
-    #[test]
-    fn prebuilt_fast_cache_requires_no_page_data_or_request_metadata() {
-        let make_prebuilt = |has_page_data, request_data_check| PrebuiltResponse {
+    fn make_prebuilt(
+        has_page_data: bool,
+        request_data_check: RequestDataCheck,
+    ) -> PrebuiltResponse {
+        PrebuiltResponse {
             identity: Bytes::new(),
             gzip: None,
             br: None,
@@ -1828,8 +2193,11 @@ mod tests {
             tags: Vec::new(),
             cached_at: Instant::now(),
             route: None,
-        };
+        }
+    }
 
+    #[test]
+    fn prebuilt_fast_cache_requires_no_page_data_or_request_metadata() {
         assert!(make_prebuilt(false, RequestDataCheck::NotRequired).can_use_fast_cache());
         assert!(!make_prebuilt(false, RequestDataCheck::Unvalidated).can_use_fast_cache());
         assert!(
@@ -1840,6 +2208,22 @@ mod tests {
             .can_use_fast_cache()
         );
         assert!(!make_prebuilt(true, RequestDataCheck::NotRequired).can_use_fast_cache());
+    }
+
+    #[test]
+    fn shared_cache_rejects_new_and_existing_private_fast_entries() {
+        let cache = StaticFastCache::new();
+        let entry = Arc::new(PrebuiltResponse {
+            cache_control: "max-age=3600, Private=\"set-cookie\"".to_string(),
+            ..make_prebuilt(false, RequestDataCheck::NotRequired)
+        });
+        insert_static_fast_cache(&cache, "/p", Arc::clone(&entry), 10);
+        assert!(!cache.contains_key("/p"));
+
+        // Simulate an existing entry without going through the write guard.
+        cache.map.insert("/p".to_string(), entry);
+        cache.entry_count.store(1, Ordering::Relaxed);
+        assert!(cache.get("/p").is_none());
     }
 
     #[test]

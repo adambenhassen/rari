@@ -1,6 +1,6 @@
 #![expect(clippy::missing_errors_doc, clippy::too_many_lines)]
 
-use std::{string::String, sync::Arc, time::Instant};
+use std::{cell::LazyCell, string::String, sync::Arc, time::Instant};
 
 use axum::{
     body,
@@ -292,30 +292,40 @@ fn cached_request_data_allows_fallback(
 fn cache_control_allows_fallback(cache_control: &str) -> bool {
     let mut is_public = false;
     let mut has_freshness = false;
-    for directive in cache_control.split(',') {
-        let (name, value) = match directive.trim().split_once('=') {
-            Some((name, value)) => (name.trim(), Some(value.trim())),
-            None => (directive.trim(), None),
-        };
-        match name.to_ascii_lowercase().as_str() {
-            "public" if value.is_none() => is_public = true,
-            "max-age" | "s-maxage" | "stale-while-revalidate" | "stale-if-error" => {
-                let Some(seconds) = value.and_then(|value| value.parse::<u64>().ok()) else {
-                    return false;
-                };
-                if (name.eq_ignore_ascii_case("max-age") || name.eq_ignore_ascii_case("s-maxage"))
-                    && seconds > 0
-                {
-                    has_freshness = true;
-                }
-            }
-            "immutable" | "must-revalidate" | "proxy-revalidate" | "no-transform" => {
-                if value.is_some() {
-                    return false;
-                }
-            }
-            _ => return false,
+    let mut directives_allowed = true;
+    let scanned = response::scan_cache_control_directives(cache_control, |directive| {
+        if !directives_allowed {
+            return;
         }
+        if directive.name.eq_ignore_ascii_case("public") && directive.value.is_none() {
+            is_public = true;
+        } else if ["max-age", "s-maxage", "stale-while-revalidate", "stale-if-error"]
+            .iter()
+            .any(|name| directive.name.eq_ignore_ascii_case(name))
+        {
+            let Some(seconds) = directive.value.and_then(|value| value.parse::<u64>().ok()) else {
+                directives_allowed = false;
+                return;
+            };
+            if (directive.name.eq_ignore_ascii_case("max-age")
+                || directive.name.eq_ignore_ascii_case("s-maxage"))
+                && seconds > 0
+            {
+                has_freshness = true;
+            }
+        } else if ["immutable", "must-revalidate", "proxy-revalidate", "no-transform"]
+            .iter()
+            .any(|name| directive.name.eq_ignore_ascii_case(name))
+        {
+            if directive.value.is_some() {
+                directives_allowed = false;
+            }
+        } else {
+            directives_allowed = false;
+        }
+    });
+    if scanned.is_none() || !directives_allowed {
+        return false;
     }
 
     is_public || has_freshness
@@ -845,11 +855,14 @@ pub async fn handle_app_route(
         Arc::clone(&state.layout_html_cache),
     );
 
+    let route_cache_control = LazyCell::new(|| state.config.get_cache_control_for_route(path));
     let lookup_key = match render_mode {
         RenderMode::Ssr => Some(response_cache_key(path, query_params_ref, None, cookie_header)),
         RenderMode::RscNavigation
             if !should_use_streaming(&route_match, &state.config)
-                && context.template_navigation_id.is_none() =>
+                && context.template_navigation_id.is_none()
+                // Older RSC entries have no Cache-Control field to check on read.
+                && response::allows_shared_cache(&route_cache_control) =>
         {
             Some(response_cache_key(path, query_params_ref, Some("rsc"), cookie_header))
         }
@@ -953,6 +966,20 @@ pub async fn handle_app_route(
 
     match render_mode {
         RenderMode::RscNavigation => {
+            let route_cache_control = *route_cache_control;
+            let mut has_private_directive = false;
+            let directives_valid =
+                response::scan_cache_control_directives(route_cache_control, |directive| {
+                    has_private_directive |= directive.name.eq_ignore_ascii_case("private");
+                })
+                .is_some();
+            let private_header = (directives_valid && has_private_directive)
+                .then(|| HeaderValue::from_str(route_cache_control))
+                .transpose()
+                .map_err(|error| {
+                    tracing::error!(key = %path, %error, "Invalid private Cache-Control header");
+                    StatusCode::INTERNAL_SERVER_ERROR
+                })?;
             let use_streaming = should_use_streaming(&route_match, &state.config);
 
             if use_streaming {
@@ -966,7 +993,7 @@ pub async fn handle_app_route(
                     .await;
                 }
 
-                let response = render_rsc_navigation_streaming(
+                let mut response = render_rsc_navigation_streaming(
                     Arc::new(state),
                     route_match,
                     context,
@@ -974,6 +1001,11 @@ pub async fn handle_app_route(
                     Arc::clone(&request_context),
                 )
                 .await?;
+                if response.status() == StatusCode::OK
+                    && let Some(value) = private_header
+                {
+                    response.headers_mut().insert(CACHE_CONTROL, value);
+                }
                 return Ok(apply_request_cache_policy(response, &request_context));
             }
             let cache_key = response_cache_key(path, query_params_ref, Some("rsc"), cookie_header);
@@ -982,7 +1014,7 @@ pub async fn handle_app_route(
                 && !warmup_publication_in_progress
                 && request_context.response_unavailable_after().is_none()
                 && request_context.response_cache_reads_allowed()
-                && context.template_navigation_id.is_none()
+                && lookup_key.is_some()
             {
                 let entry = match candidate.take() {
                     Some(entry) => entry,
@@ -1133,9 +1165,11 @@ pub async fn handle_app_route(
                     }
                 }
 
-                let cache_control = state.config.get_cache_control_for_route(path);
+                if let Some(value) = private_header {
+                    response_builder = response_builder.header(CACHE_CONTROL, value);
+                }
                 let cache_policy =
-                    response::RouteCachePolicy::from_cache_control(cache_control, path);
+                    response::RouteCachePolicy::from_cache_control(route_cache_control, path);
 
                 let request_data_check =
                     response::request_data_check(&request_context, context.metadata.as_ref());
@@ -1314,19 +1348,11 @@ pub async fn handle_app_route(
                         )))
                     })?;
 
-                    let cache_control_value =
-                        parts.headers.get("cache-control").and_then(|v| v.to_str().ok());
-
-                    let cache_policy = if let Some(cc) = cache_control_value {
-                        response::RouteCachePolicy::from_cache_control(cc, path)
-                    } else {
-                        let mut policy = response::RouteCachePolicy {
-                            ttl: state.response_cache.config.default_ttl,
-                            ..Default::default()
-                        };
-                        policy.tags.push(path.to_string());
-                        policy
-                    };
+                    let cache_policy = response::RouteCachePolicy::from_headers(
+                        &parts.headers,
+                        path,
+                        state.response_cache.config.default_ttl,
+                    );
 
                     let request_data_check =
                         response::request_data_check(&request_context, context.metadata.as_ref());
@@ -1460,6 +1486,7 @@ pub async fn handle_app_route(
                 .render_route_with_streaming(
                     &route_match,
                     &context,
+                    state.config.get_cache_control_for_route(&context.pathname),
                     Some(Arc::clone(&request_context)),
                     false,
                     None,
@@ -1482,6 +1509,7 @@ pub async fn handle_app_route(
                             .render_route_with_streaming(
                                 &route_match,
                                 &context,
+                                state.config.get_cache_control_for_route(&context.pathname),
                                 Some(Arc::clone(&request_context)),
                                 false,
                                 None,
@@ -1548,7 +1576,7 @@ pub async fn handle_app_route(
             let cache_control_value = if request_context.must_send_no_store() {
                 "no-store"
             } else {
-                state.config.get_cache_control_for_route(path)
+                *route_cache_control
             };
             let cache_policy =
                 response::RouteCachePolicy::from_cache_control(cache_control_value, path);

@@ -50,8 +50,9 @@ pub fn is_rari_page_not_found(err: &RariError) -> bool {
 }
 
 fn should_use_layout_html_cache(
-    context: &LayoutRenderContext,
+    path: &str,
     request_context: Option<&RequestContext>,
+    route_cache_control: &str,
 ) -> bool {
     if request_context.is_some_and(|ctx| ctx.skip_layout_html_cache) {
         return false;
@@ -60,12 +61,7 @@ fn should_use_layout_html_cache(
         return false;
     }
 
-    let Some(config) = Config::get() else {
-        return true;
-    };
-
-    let cache_control = config.get_cache_control_for_route(&context.pathname);
-    RouteCachePolicy::from_cache_control(cache_control, &context.pathname).enabled
+    RouteCachePolicy::from_cache_control(route_cache_control, path).enabled
 }
 const JS_GET_RESULT: &str = r"
 globalThis['~rsc'].renderResult
@@ -902,6 +898,7 @@ impl LayoutRenderer {
         &self,
         route_match: &AppRouteMatch,
         context: &LayoutRenderContext,
+        route_cache_control: &str,
         request_context: Option<Arc<RequestContext>>,
         return_rsc_on_fallback: bool,
         metadata_rx: Option<oneshot::Receiver<Option<PageMetadata>>>,
@@ -925,8 +922,11 @@ impl LayoutRenderer {
             && !needs_streaming
             && metadata_rx.is_none()
             && route_match.not_found.is_none()
-            && should_use_layout_html_cache(context, request_context.as_deref())
-        {
+            && should_use_layout_html_cache(
+                &context.pathname,
+                request_context.as_deref(),
+                route_cache_control,
+            ) {
             let cookie_header =
                 request_context.as_deref().and_then(|ctx| ctx.cookie_header.as_deref());
             utils::generate_cache_key(route_match, context, cookie_header)
@@ -1832,6 +1832,12 @@ mod tests {
         let cache = LayoutHtmlCache::with_handler(Arc::new(UnmeasuredCacheHandler));
 
         assert_eq!(cache.get_metrics(), LayoutCacheMetrics { entries: 1, bytes: None });
+    }
+
+    #[test]
+    fn layout_html_cache_obeys_route_cache_policy() {
+        assert!(should_use_layout_html_cache("/public", None, "public, max-age=60"));
+        assert!(!should_use_layout_html_cache("/private", None, "private, max-age=60"));
     }
 
     #[test]

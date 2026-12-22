@@ -8,6 +8,33 @@ import { expect, test } from '@playwright/test'
 import { getBinaryPath } from '../../packages/rari/src/cli/platform'
 import { close, listen } from './shared/test-server'
 
+for (const [path, accept] of [
+  ['/p', 'text/html'],
+  ['/p', 'text/x-component'],
+  ['/p-streaming', 'text/x-component'],
+] as const) {
+  test(`private responses render afresh for each ${accept} request to ${path}`, async ({
+    request,
+  }) => {
+    let previous: string | undefined
+    for (const session of ['alice', 'bob']) {
+      const response = await request.get(path, {
+        headers: { Accept: accept, Cookie: `session=${session}` },
+      })
+      expect(response.status()).toBe(200)
+      expect(response.headers()['content-type']).toContain(accept)
+      if (path === '/p-streaming') expect(response.headers()['x-render-mode']).toBe('streaming')
+      expect(response.headers()['cache-control']).toBe('private, max-age=3600')
+      expect(response.headers()['x-cache']).not.toBe('HIT')
+      const body = await response.text()
+      const marker = /private-render-[\da-f-]{36}/.exec(body)?.[0]
+      expect(marker).toBeDefined()
+      if (previous != null) expect(body).not.toContain(previous)
+      previous = marker
+    }
+  })
+}
+
 test('getData availability and request data preserve shared cache boundaries', async ({
   request,
 }) => {

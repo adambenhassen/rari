@@ -298,9 +298,7 @@ test.describe('Dynamic Routes', () => {
         expect(await pageCallCountResponse.text()).toContain('data-testid="page-call-count">2</p>')
       })
 
-      test('does not serve a private cached response after rendering fails', async ({
-        request,
-      }) => {
+      test('returns the fallback shell on a cold private render failure', async ({ request }) => {
         const cacheCase = `private-render-second-call-${Date.now()}-${Math.random()}`
         const url = `/get-data-props/private-fallback?getDataFailure=render-second-call&case=${cacheCase}`
         const firstResponse = await request.get(url, { headers: { 'X-Session': 'alice' } })
@@ -311,9 +309,10 @@ test.describe('Dynamic Routes', () => {
         expect(firstResponse.status()).toBe(200)
         expect(firstResponse.headers()['x-cache']).toBe('MISS')
         expect(firstResponse.headers()['cache-control']).toBe('private, max-age=3600')
+        expect(firstBody).toContain('data-testid="request-data-id"')
         expect(secondResponse.status()).toBe(200)
         expect(secondResponse.headers()['x-cache']).not.toBe('HIT')
-        expect(secondBody).not.toBe(firstBody)
+        expect(secondBody).toContain('<body></body>')
 
         const pageCallCountResponse = await request.get(
           `/get-data-props/article?getDataFailure=read-page-call-count&case=${cacheCase}`,
@@ -432,7 +431,7 @@ test.describe('Dynamic Routes', () => {
         expect(pageCallCount).toBeGreaterThan(0)
       })
 
-      test('does not serve a private warmup response after a render failure', async ({
+      test('returns the fallback shell on a cold private render failure after warmup', async ({
         request,
       }, testInfo) => {
         test.skip(
@@ -447,11 +446,12 @@ test.describe('Dynamic Routes', () => {
         const secondResponse = await request.get(url)
 
         expect(firstResponse.status()).toBe(200)
-        expect(firstResponse.headers()['x-cache']).toBe('HIT')
+        expect(firstResponse.headers()['x-cache']).toBe('MISS')
         expect(firstResponse.headers()['cache-control']).toBe('private, max-age=3600')
+        expect(firstBody).toContain('data-testid="request-data-id"')
         expect(secondResponse.status()).toBe(200)
         expect(secondResponse.headers()['x-cache']).not.toBe('HIT')
-        expect(await secondResponse.text()).not.toBe(firstBody)
+        expect(await secondResponse.text()).toContain('<body></body>')
 
         const pageCallCountResponse = await request.get(
           `${url}?getDataFailure=read-warmup-page-call-count`,
