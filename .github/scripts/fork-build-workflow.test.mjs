@@ -7,6 +7,29 @@ import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 
 const workflow = await readFile(new URL('../workflows/fork-build.yml', import.meta.url), 'utf8')
+const runNameTemplate = workflow.match(/^run-name: (.+)$/m)?.[1]
+
+function renderRunName(inputs) {
+  return runNameTemplate.replace(/\$\{\{\s*([\s\S]*?)\s*}}/g, (_, expression) =>
+    runInNewContext(expression, {
+      github: { workflow: 'Fork build' },
+      inputs,
+      format: (template, issue) => template.replace('{0}', issue),
+    }),
+  )
+}
+
+test('adds a nonempty issue key to the workflow run name', () => {
+  assert.ok(runNameTemplate, 'Missing workflow run name')
+  assert.equal(renderRunName({ issue: 'MAIN-5522' }), 'Fork build [MAIN-5522]')
+
+  for (const inputs of [{ issue: '' }, {}]) {
+    const name = renderRunName(inputs)
+    assert.equal(name, 'Fork build')
+    assert.doesNotMatch(name, /\[/)
+    assert.equal(name.endsWith(' '), false)
+  }
+})
 
 function jobBlock(name) {
   const start = workflow.indexOf(`  ${name}:\n`)
