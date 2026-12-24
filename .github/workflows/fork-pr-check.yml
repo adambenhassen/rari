@@ -28,6 +28,8 @@ jobs:
       CARGO_INCREMENTAL: 0
       NODE_OPTIONS: --max-old-space-size=6144
       PNPM_CONFIG_WORKSPACE_CONCURRENCY: 1
+      # Cargo stores absolute paths in build output, so the cached build lives at one path, not in the checkout.
+      RELEASE_TARGET_DIR: /var/tmp/rari-release-target
       RUSTUP_TOOLCHAIN: nightly-2026-11-22
     steps:
       - name: Checkout
@@ -108,6 +110,11 @@ jobs:
           toolchain: nightly-2026-11-22
           components: clippy, rustfmt
 
+      # The cache action stores paths relative to the checkout, so an entry only fits checkouts of the same depth.
+      - name: Record checkout depth
+        id: checkout-depth
+        run: echo "depth=$(tr -cd / <<<"$GITHUB_WORKSPACE" | wc -c)" >> "$GITHUB_OUTPUT"
+
       - name: Restore Cargo build cache
         id: cargo-cache
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -115,9 +122,9 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target/release
+            ${{ env.RELEASE_TARGET_DIR }}/release
           # PR-number keys separate caches by convention; the runner does not enforce PR scope.
-          key: cargo-release-v2-pr-${{ github.event.pull_request.number }}-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-release-v3-pr-${{ github.event.pull_request.number }}-${{ runner.os }}-depth-${{ steps.checkout-depth.outputs.depth }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
 
       - name: Create snapshot placeholder
         run: |
@@ -132,6 +139,7 @@ jobs:
         run: cargo build --release --manifest-path tools/snapshot/Cargo.toml
         env:
           CARGO_BUILD_JOBS: '1'
+          CARGO_TARGET_DIR: ${{ env.RELEASE_TARGET_DIR }}
           CARGO_PROFILE_RELEASE_DEBUG: none
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
           CARGO_PROFILE_RELEASE_LTO: 'false'
@@ -142,6 +150,7 @@ jobs:
         run: cargo run --release --manifest-path tools/snapshot/Cargo.toml -- crates/rari/snapshots
         env:
           CARGO_BUILD_JOBS: '1'
+          CARGO_TARGET_DIR: ${{ env.RELEASE_TARGET_DIR }}
           CARGO_PROFILE_RELEASE_DEBUG: none
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
           CARGO_PROFILE_RELEASE_LTO: 'false'
@@ -155,11 +164,13 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target/release
+            ${{ env.RELEASE_TARGET_DIR }}/release
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
       - name: Clean release artifacts before Rust checks
         run: cargo clean --release
+        env:
+          CARGO_TARGET_DIR: ${{ env.RELEASE_TARGET_DIR }}
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
