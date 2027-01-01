@@ -651,7 +651,7 @@ pub(crate) fn allows_shared_cache(cache_control: &str) -> bool {
     ParsedCacheControl::parse(cache_control).is_some_and(ParsedCacheControl::allows_shared_cache)
 }
 
-fn cache_control_rejection(cache_control: &str) -> Option<&'static str> {
+pub(crate) fn cache_control_rejection(cache_control: &str) -> Option<&'static str> {
     ParsedCacheControl::parse(cache_control).map_or(Some("unreadable"), |policy| policy.rejection)
 }
 

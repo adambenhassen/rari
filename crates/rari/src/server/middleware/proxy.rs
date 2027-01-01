@@ -26,7 +26,7 @@ use tower::{Layer, Service};
 
 use crate::{
     runtime::JsExecutionRuntime,
-    server::{config::Config, host::types::ServerState},
+    server::{cache::response::cache_control_rejection, config::Config, host::types::ServerState},
     utils::path::path_to_file_url,
 };
 
@@ -150,10 +150,67 @@ fn apply_request_headers(headers: &mut HeaderMap, map: FxHashMap<String, JsonHea
     }
 }
 
-fn apply_string_headers(headers: &mut HeaderMap, map: FxHashMap<String, String>) {
-    let json_map =
-        map.into_iter().map(|(key, value)| (key, JsonHeaderValue::Single(value))).collect();
-    apply_response_headers(headers, json_map);
+fn header_rule_values(map: FxHashMap<String, String>) -> FxHashMap<String, JsonHeaderValue> {
+    map.into_iter().map(|(key, value)| (key, JsonHeaderValue::Single(value))).collect()
+}
+
+/// Request extension set when the proxy's response `Cache-Control` rules out shared
+/// caching: the request is rendered for itself, and nothing is read from or written to
+/// the server-side caches.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct SharedCacheBypass;
+
+/// `fields` are the `Cache-Control` fields one by one, where `headers` may hold them joined:
+/// a quote opened in one field would then hide a directive in a later one.
+fn declares_no_shared_cache(
+    headers: &FxHashMap<String, JsonHeaderValue>,
+    fields: Option<&[String]>,
+) -> bool {
+    let restricted = |value: &str| cache_control_rejection(value).is_some();
+    match fields {
+        Some(fields) => fields.iter().any(|field| restricted(field)),
+        None => headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(header::CACHE_CONTROL.as_str()))
+            .flat_map(|(_, value)| value.as_strs())
+            .any(restricted),
+    }
+}
+
+/// The headers reach the response only after the render, so the caching decision they
+/// carry has to travel with the request.
+async fn call_with_response_headers<S>(
+    inner: &mut S,
+    mut request: Request,
+    headers: FxHashMap<String, JsonHeaderValue>,
+    cache_control_fields: Option<Vec<String>>,
+) -> Result<Response, S::Error>
+where
+    S: Service<Request, Response = Response>,
+{
+    if declares_no_shared_cache(&headers, cache_control_fields.as_deref()) {
+        request.extensions_mut().insert(SharedCacheBypass);
+    }
+    let mut response = inner.call(request).await?;
+    apply_response_headers(response.headers_mut(), headers);
+    Ok(response)
+}
+
+/// A rewrite's response headers reach the client only when they rule out shared caching.
+async fn call_rewritten<S>(
+    inner: &mut S,
+    request: Request,
+    mut headers: FxHashMap<String, JsonHeaderValue>,
+    cache_control_fields: Option<Vec<String>>,
+) -> Result<Response, S::Error>
+where
+    S: Service<Request, Response = Response>,
+{
+    if !declares_no_shared_cache(&headers, cache_control_fields.as_deref()) {
+        headers.clear();
+    }
+    call_with_response_headers(inner, request, headers, cache_control_fields).await
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -165,6 +222,8 @@ struct ProxyResult {
     request_headers: Option<FxHashMap<String, JsonHeaderValue>>,
     #[serde(rename = "responseHeaders")]
     response_headers: Option<FxHashMap<String, JsonHeaderValue>>,
+    #[serde(rename = "cacheControlFields")]
+    cache_control_fields: Option<Vec<String>>,
     rewrite: Option<String>,
     redirect: Option<RedirectInfo>,
 }
@@ -534,9 +593,9 @@ where
                         }
                     },
                     AppliedProxyRule::Headers(headers) => {
-                        let mut response = inner.call(request).await?;
-                        apply_string_headers(response.headers_mut(), headers);
-                        return Ok(response);
+                        let headers = header_rule_values(headers);
+                        return call_with_response_headers(&mut inner, request, headers, None)
+                            .await;
                     }
                     AppliedProxyRule::Block => {
                         return Ok(Response::builder()
@@ -576,9 +635,11 @@ where
                             }
                             Err(e) => {
                                 tracing::error!("Failed to parse rewrite path: {}", e);
-                                return inner.call(request).await;
                             }
                         }
+                        let headers = result.response_headers.unwrap_or_default();
+                        let fields = result.cache_control_fields;
+                        return call_rewritten(&mut inner, request, headers, fields).await;
                     }
 
                     if let Some(headers) = result.request_headers {
@@ -598,13 +659,10 @@ where
                     }
 
                     if result.continue_ {
-                        let mut response = inner.call(request).await?;
-
-                        if let Some(headers) = result.response_headers {
-                            apply_response_headers(response.headers_mut(), headers);
-                        }
-
-                        return Ok(response);
+                        let headers = result.response_headers.unwrap_or_default();
+                        let fields = result.cache_control_fields;
+                        return call_with_response_headers(&mut inner, request, headers, fields)
+                            .await;
                     }
 
                     inner.call(request).await
@@ -705,6 +763,8 @@ pub async fn initialize_proxy(state: &ServerState) -> Result<(), RariError> {
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
+    use std::{convert::Infallible, iter};
+
     use super::*;
 
     #[test]
@@ -880,5 +940,156 @@ mod tests {
     fn resolve_redirect_destination_uses_relative_location_without_origin() {
         assert_eq!(resolve_redirect_destination("/docs/getting-started"), "/docs/getting-started");
         assert_eq!(resolve_redirect_destination("relative"), "/relative");
+    }
+
+    async fn rewrite_with(
+        headers: FxHashMap<String, JsonHeaderValue>,
+        fields: Option<&[&str]>,
+    ) -> (bool, HeaderMap) {
+        let mut bypassed = false;
+        let mut inner = tower::service_fn(|request: Request| {
+            bypassed = request.extensions().get::<SharedCacheBypass>().is_some();
+            async { Ok::<_, Infallible>(Response::new(Body::empty())) }
+        });
+        let request = Request::new(Body::empty());
+        let response = call_rewritten(&mut inner, request, headers, owned(fields)).await.unwrap();
+        (bypassed, response.headers().clone())
+    }
+
+    #[tokio::test]
+    async fn marked_rewrite_bypasses_shared_caches_and_keeps_its_cache_control() {
+        for value in ["private, max-age=60", "no-store", "no-cache", "max-age=60, }"] {
+            let (bypassed, headers) = rewrite_with(one_header("cache-control", value), None).await;
+            assert!(bypassed, "{value}");
+            assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), value);
+        }
+    }
+
+    #[tokio::test]
+    async fn shareable_rewrite_is_not_marked_and_drops_its_cache_control() {
+        let (bypassed, headers) =
+            rewrite_with(one_header("cache-control", "public, max-age=60"), None).await;
+
+        assert!(!bypassed);
+        assert!(headers.is_empty());
+    }
+
+    async fn continue_with(
+        headers: FxHashMap<String, JsonHeaderValue>,
+        fields: Option<&[&str]>,
+    ) -> (bool, HeaderMap) {
+        let mut bypassed = false;
+        let mut inner = tower::service_fn(|request: Request| {
+            bypassed = request.extensions().get::<SharedCacheBypass>().is_some();
+            async { Ok::<_, Infallible>(Response::new(Body::empty())) }
+        });
+        let request = Request::new(Body::empty());
+        let response =
+            call_with_response_headers(&mut inner, request, headers, owned(fields)).await.unwrap();
+        (bypassed, response.headers().clone())
+    }
+
+    fn owned(fields: Option<&[&str]>) -> Option<Vec<String>> {
+        fields.map(|fields| fields.iter().map(|&field| field.to_owned()).collect())
+    }
+
+    fn one_header(name: &str, value: &str) -> FxHashMap<String, JsonHeaderValue> {
+        iter::once((name.to_owned(), JsonHeaderValue::Single(value.to_owned()))).collect()
+    }
+
+    #[tokio::test]
+    async fn restricted_proxy_cache_control_bypasses_shared_caches() {
+        for value in [
+            "private",
+            "private, max-age=60",
+            "no-store",
+            "no-cache",
+            "Private",
+            "No-Store",
+            "NO-CACHE",
+            "max-age=60, private",
+            r#"private="set-cookie""#,
+        ] {
+            let (bypassed, headers) = continue_with(one_header("Cache-Control", value), None).await;
+            assert!(bypassed, "{value}");
+            assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), value);
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_proxy_cache_control_bypasses_shared_caches() {
+        for value in ["max-age=60, }", r#""private""#, "max-age=60, priv\u{e9}"] {
+            let (bypassed, _) = continue_with(one_header("cache-control", value), None).await;
+            assert!(bypassed, "{value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn appended_fields_are_matched_one_by_one() {
+        let joined = r#"ext="a, private, b""#;
+        let fields: &[&str] = &[r#"ext="a"#, "private", r#"b""#];
+        let (continued, _) = continue_with(one_header("cache-control", joined), Some(fields)).await;
+        let (rewritten, headers) =
+            rewrite_with(one_header("cache-control", joined), Some(fields)).await;
+
+        assert!(continued && rewritten);
+        assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), joined);
+    }
+
+    #[tokio::test]
+    async fn a_quoted_comma_keeps_the_shared_caches() {
+        for value in [r#"public, max-age=60, ext="a, b""#, r#"max-age=60, ext="a, private, b""#] {
+            let fields: &[&str] = &[value];
+            let (continued, _) =
+                continue_with(one_header("cache-control", value), Some(fields)).await;
+            let (rewritten, headers) =
+                rewrite_with(one_header("cache-control", value), Some(fields)).await;
+
+            assert!(!continued && !rewritten, "{value}");
+            assert!(headers.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn every_proxy_cache_control_value_counts() {
+        let values = vec!["public, max-age=60".to_owned(), "private".to_owned()];
+        let headers =
+            iter::once(("cache-control".to_owned(), JsonHeaderValue::Multiple(values))).collect();
+
+        assert!(continue_with(headers, None).await.0);
+    }
+
+    #[tokio::test]
+    async fn shareable_proxy_headers_keep_the_shared_caches() {
+        for headers in [
+            FxHashMap::default(),
+            one_header("cache-control", "public, max-age=60"),
+            one_header("cache-control", r#"public, max-age=60, ext="a,b""#),
+            one_header("x-robots-tag", "private"),
+        ] {
+            assert!(!continue_with(headers, None).await.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn manifest_header_rule_bypasses_shared_caches() {
+        let rule = ProxyRule {
+            source: "/p".to_owned(),
+            rule_type: "header".to_owned(),
+            destination: None,
+            permanent: None,
+            headers: Some(iter::once(("Cache-Control".to_owned(), "private".to_owned())).collect()),
+        };
+        let headers = apply_proxy_rule(&rule)
+            .and_then(|applied| match applied {
+                AppliedProxyRule::Headers(headers) => Some(headers),
+                _ => None,
+            })
+            .unwrap();
+
+        let (bypassed, headers) = continue_with(header_rule_values(headers), None).await;
+
+        assert!(bypassed);
+        assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "private");
     }
 }

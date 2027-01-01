@@ -12,7 +12,7 @@ use std::{
 
 use axum::{
     body::{Body, Bytes},
-    extract::State,
+    extract::{Extension, State},
     http::{HeaderMap, StatusCode, Uri, header},
     response::Response,
 };
@@ -40,7 +40,10 @@ use crate::{
         config::RedirectConfig,
         error_response,
         host::utils::http::{extract_headers, extract_search_params, is_origin_allowed},
-        middleware::request_context::{PendingCookie, PendingCookieKey, RequestContext},
+        middleware::{
+            proxy::SharedCacheBypass,
+            request_context::{PendingCookie, PendingCookieKey, RequestContext},
+        },
         routing::app::cache::{
             request_cookie_header, response_cache_key, route_query_params_for_cache,
         },
@@ -546,6 +549,7 @@ async fn compose_action_refresh_route(
     headers: &HeaderMap,
     request_context: Arc<RequestContext>,
     sticky_runtime: Option<&Arc<dyn JsRuntimeInterface>>,
+    bypass_shared_caches: bool,
 ) -> Result<Option<String>, RariError> {
     let Some((pathname, search, query_params)) = parse_action_refresh_target(headers) else {
         return Ok(None);
@@ -567,9 +571,9 @@ async fn compose_action_refresh_route(
     let cache_query = route_query_params_for_cache(&query_params);
     let fast_key =
         ResponseCache::generate_static_fast_cache_key(&pathname, cache_query.as_ref(), None);
-    let mut known_no_page_data =
-        state.static_fast_cache.get(&fast_key).is_some_and(|entry| !entry.has_page_data);
-    if !known_no_page_data {
+    let mut known_no_page_data = !bypass_shared_caches
+        && state.static_fast_cache.get(&fast_key).is_some_and(|entry| !entry.has_page_data);
+    if !bypass_shared_caches && !known_no_page_data {
         let key = response_cache_key(
             &pathname,
             cache_query.as_ref(),
@@ -662,20 +666,23 @@ pub async fn handle_server_action(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, StatusCode> {
-    handle_server_action_at_path(state, "/_rari/action".to_string(), headers, body).await
+    // The proxy never runs for `/_rari/` paths, so there is no bypass to carry.
+    handle_server_action_at_path(state, "/_rari/action".to_string(), headers, body, false).await
 }
 
 pub async fn handle_page_server_action(
     State(state): State<ServerState>,
     uri: Uri,
     headers: HeaderMap,
+    bypass: Option<Extension<SharedCacheBypass>>,
     body: Bytes,
 ) -> Result<Response, StatusCode> {
     if !is_server_action_request(&headers) {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
 
-    handle_server_action_at_path(state, uri.path().to_string(), headers, body).await
+    let request_path = uri.path().to_string();
+    handle_server_action_at_path(state, request_path, headers, body, bypass.is_some()).await
 }
 
 async fn handle_server_action_at_path(
@@ -683,6 +690,7 @@ async fn handle_server_action_at_path(
     request_path: String,
     headers: HeaderMap,
     body: Bytes,
+    bypass_shared_caches: bool,
 ) -> Result<Response, StatusCode> {
     let allowed_origins = state.config.action_origins();
     if let Err(e) = check_origin(&headers, &allowed_origins) {
@@ -886,6 +894,7 @@ async fn handle_server_action_at_path(
             &headers,
             Arc::clone(&request_context),
             Some(leased.runtime()),
+            bypass_shared_caches,
         )
         .await;
         revalidated_path = match refresh_result {
@@ -1128,8 +1137,155 @@ pub fn build_set_cookie_header(cookie: &PendingCookie) -> Result<String, RariErr
 #[cfg(test)]
 #[expect(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
+    use std::{env, time::Instant};
+
+    use tokio::fs;
+
     use super::*;
-    use crate::server::{config::RedirectConfig, middleware::request_context::PendingCookie};
+    use crate::{
+        rendering::layout::component_dist_path,
+        server::{
+            cache::{
+                response::{
+                    CacheConfig, CacheMetadata, CachedResponse, PrebuiltResponse, RequestDataCheck,
+                    StaticFastCache, insert_static_fast_cache,
+                },
+                warmup::tests::test_server_state,
+            },
+            config::RedirectConfig,
+            middleware::request_context::PendingCookie,
+            routing::app_router::{AppRouteEntry, AppRouteManifest, AppRouter},
+        },
+    };
+
+    /// Refreshes a route that has one cache tier seeded with "no getData", and reports
+    /// whether getData ran anyway.
+    async fn action_refresh_runs_get_data(
+        seed_fast_tier: bool,
+        bypass_shared_caches: bool,
+    ) -> Result<bool, RariError> {
+        static NEXT_ROUTE_ID: AtomicU64 = AtomicU64::new(0);
+
+        let route_id = NEXT_ROUTE_ID.fetch_add(1, Ordering::Relaxed);
+        let path = format!("/__action_refresh_{route_id}");
+        let file_path = format!("__action_refresh_{route_id}/page.tsx");
+
+        let response_cache = Arc::new(ResponseCache::new(CacheConfig::default()));
+        let static_fast_cache = Arc::new(StaticFastCache::new());
+        let mut state = test_server_state(
+            Arc::default(),
+            Arc::clone(&static_fast_cache),
+            Arc::clone(&response_cache),
+        );
+        state.renderer.lock().await.initialize().await?;
+
+        let module = component_dist_path(&env::current_dir()?.join("dist/server"), &file_path);
+        let module_dir =
+            module.parent().ok_or_else(|| RariError::internal("page module has no parent"))?;
+        fs::create_dir_all(module_dir).await?;
+        fs::write(
+            &module,
+            "export async function getData() { throw new Error('getData ran') }\n\
+             export default function Page() { return null }\n",
+        )
+        .await?;
+
+        state.app_router = Some(Arc::new(AppRouter::new(AppRouteManifest {
+            routes: vec![AppRouteEntry {
+                path: path.clone(),
+                file_path,
+                component_id: None,
+                css: Vec::new(),
+                segments: Vec::new(),
+                params: Vec::new(),
+                is_dynamic: false,
+                static_params: None,
+            }],
+            layouts: Vec::new(),
+            loading: Vec::new(),
+            errors: Vec::new(),
+            not_found: Vec::new(),
+            templates: Vec::new(),
+            generated: "test".to_string(),
+        })));
+
+        let fast_key = ResponseCache::generate_static_fast_cache_key(&path, None, None);
+        let response_key = response_cache_key(&path, None, None, None);
+        if seed_fast_tier {
+            let prebuilt = PrebuiltResponse {
+                identity: Bytes::from_static(b"cached"),
+                gzip: None,
+                br: None,
+                zstd: None,
+                etag: "etag".to_string(),
+                content_type: "text/html; charset=utf-8".to_string(),
+                cache_control: "public, max-age=60".to_string(),
+                is_not_found: false,
+                has_page_data: false,
+                has_dynamic_metadata: false,
+                request_data_check: RequestDataCheck::NotRequired,
+                tags: Vec::new(),
+                cached_at: Instant::now(),
+                route: None,
+            };
+            insert_static_fast_cache(&static_fast_cache, &fast_key, Arc::new(prebuilt), 10);
+        } else {
+            let cached = CachedResponse {
+                body: Bytes::from_static(b"cached"),
+                headers: HeaderMap::new(),
+                metadata: CacheMetadata {
+                    cached_at: Instant::now(),
+                    ttl: 60,
+                    etag: None,
+                    tags: Vec::new(),
+                    has_page_data: false,
+                    has_dynamic_metadata: false,
+                    request_data_check: RequestDataCheck::NotRequired,
+                },
+                compressed_zstd: None,
+                compressed_br: None,
+                compressed_gzip: None,
+            };
+            response_cache.set(response_key.clone(), cached).await;
+        }
+
+        let mut headers = HeaderMap::new();
+        let router_state = serde_json::json!({ "pathname": path }).to_string();
+        headers.insert(
+            "rari-router-state",
+            router_state.parse().map_err(|_| RariError::internal("invalid router state"))?,
+        );
+        let request_context = Arc::new(RequestContext::new(path.clone()));
+        let refreshed = compose_action_refresh_route(
+            &state,
+            &headers,
+            Arc::clone(&request_context),
+            None,
+            bypass_shared_caches,
+        )
+        .await;
+        fs::remove_file(&module).await?;
+
+        assert_eq!(refreshed?, Some(path));
+        assert!(static_fast_cache.get(&fast_key).is_none());
+        assert!(response_cache.candidate(&response_key).await.is_none());
+        // A getData failure is what turns cache writes off here.
+        Ok(!request_context.response_cache_allowed())
+    }
+
+    #[tokio::test]
+    async fn action_refresh_skips_fast_tier_for_a_bypassed_request() -> Result<(), RariError> {
+        assert!(!action_refresh_runs_get_data(true, false).await?);
+        assert!(action_refresh_runs_get_data(true, true).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn action_refresh_skips_response_cache_for_a_bypassed_request() -> Result<(), RariError> {
+        assert!(!action_refresh_runs_get_data(false, false).await?);
+        assert!(action_refresh_runs_get_data(false, true).await?);
+        Ok(())
+    }
 
     #[test]
     fn test_redirect_relative_url_allowed() {

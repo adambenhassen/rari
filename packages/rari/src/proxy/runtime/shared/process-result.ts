@@ -1,5 +1,16 @@
 import type { ResponseLike, SimpleProxyResult } from './types'
+import { isFunction } from '@/shared/utils/type-guards'
 import { applyResponseCookies, collectAllHeaders, extractProxyHeaders } from './headers'
+
+// The server reads each Cache-Control field on its own, and `Headers` only hands them back
+// joined. rari's runtime provides the lookup that keeps them apart.
+function cacheControlFields(headers: ResponseLike['headers']): string[] | undefined {
+  const headerValues: unknown = Reflect.get(globalThis, '~rariHeaderValues')
+  if (!isFunction(headerValues) || !(headers instanceof Headers)) return undefined
+
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion rari runtime lookup
+  return headerValues(headers, 'cache-control') as string[]
+}
 
 export function checkForRewrite(result: ResponseLike | null): SimpleProxyResult | null {
   if (!result) return null
@@ -7,9 +18,13 @@ export function checkForRewrite(result: ResponseLike | null): SimpleProxyResult 
   const rewriteHeader = result.headers?.get?.('x-rari-proxy-rewrite')
 
   if (rewriteHeader != null && rewriteHeader !== '') {
+    // The server needs this to decide whether the rewritten request may use its caches.
+    const cacheControl = result.headers?.get?.('cache-control')
     return {
       continue: false,
       rewrite: rewriteHeader,
+      responseHeaders: cacheControl != null ? { 'cache-control': cacheControl } : undefined,
+      cacheControlFields: cacheControlFields(result.headers),
     }
   }
 
@@ -41,6 +56,7 @@ export function handleContinueWithHeaders(result: ResponseLike): SimpleProxyResu
     continue: true,
     requestHeaders,
     responseHeaders: Object.keys(responseHeaders).length > 0 ? responseHeaders : undefined,
+    cacheControlFields: cacheControlFields(result.headers),
   }
 }
 

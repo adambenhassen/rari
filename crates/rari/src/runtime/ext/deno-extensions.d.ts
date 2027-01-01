@@ -245,6 +245,7 @@ declare module 'ext:deno_web/16_image_data.js' {
 
 declare module 'ext:deno_fetch/20_headers.js' {
   export const Headers: typeof globalThis.Headers
+  export function headerListFromHeaders(headers: Headers): [string, string][]
 }
 
 declare module 'ext:deno_fetch/21_formdata.js' {

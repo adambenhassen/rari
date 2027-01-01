@@ -13,6 +13,7 @@ export interface SimpleProxyResult {
   readonly rewrite?: string
   readonly requestHeaders?: Readonly<Record<string, string | readonly string[]>>
   readonly responseHeaders?: Readonly<Record<string, string | readonly string[]>>
+  readonly cacheControlFields?: readonly string[]
   readonly response?: {
     readonly status: number
     readonly headers: Readonly<Record<string, string | readonly string[]>>

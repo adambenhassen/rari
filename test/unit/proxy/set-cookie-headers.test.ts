@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vite-plus/test'
+import { afterEach, describe, expect, it } from 'vite-plus/test'
 import { RariResponse } from '../../../packages/rari/src/proxy/http/response'
 import {
   applyResponseCookies,
@@ -8,6 +8,7 @@ import {
 import {
   handleContinueWithHeaders,
   handleDirectResponse,
+  processProxyResult,
 } from '../../../packages/rari/src/proxy/runtime/shared/process-result'
 
 describe('proxy response Set-Cookie serialization', () => {
@@ -84,5 +85,49 @@ describe('proxy response Set-Cookie serialization', () => {
 
     const collected = collectAllHeaders(headers)
     expect(collected['set-cookie']).toEqual(setCookieValues)
+  })
+})
+
+describe('proxy rewrite results', () => {
+  it('carries the Cache-Control of a rewrite and no other response header', async () => {
+    const response = RariResponse.rewrite('/target')
+    response.headers.set('Cache-Control', 'private, max-age=60')
+    response.headers.set('X-Other', '1')
+    response.cookies.set('a', '1')
+
+    expect(await processProxyResult(response)).toEqual({
+      continue: false,
+      rewrite: '/target',
+      responseHeaders: { 'cache-control': 'private, max-age=60' },
+    })
+  })
+
+  it('carries no response headers for a rewrite without Cache-Control', async () => {
+    const result = await processProxyResult(RariResponse.rewrite('/target'))
+
+    expect(result.responseHeaders).toBeUndefined()
+  })
+})
+
+describe('appended proxy Cache-Control fields', () => {
+  afterEach(() => {
+    Reflect.deleteProperty(globalThis, '~rariHeaderValues')
+  })
+
+  it.each([
+    ['continue', RariResponse.next()],
+    ['rewrite', RariResponse.rewrite('/target')],
+  ])('reach the server one by one on a %s', async (_kind, response) => {
+    const fields = ['ext="a', 'private', 'b"']
+    for (const value of fields) response.headers.append('Cache-Control', value)
+    // Stands in for rari's runtime, the only one that can tell appended fields apart.
+    Reflect.set(globalThis, '~rariHeaderValues', (headers: Headers, name: string) =>
+      headers === response.headers && name === 'cache-control' ? fields : [],
+    )
+
+    const result = await processProxyResult(response)
+
+    expect(result.cacheControlFields).toEqual(fields)
+    expect(result.responseHeaders?.['cache-control']).toBe('ext="a, private, b"')
   })
 })

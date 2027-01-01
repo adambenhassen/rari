@@ -578,7 +578,7 @@ fn create_warmup_context(route_match: &AppRouteMatch) -> LayoutRenderContext {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         fs, io,
         path::PathBuf,
@@ -739,7 +739,7 @@ mod tests {
         })
     }
 
-    fn test_server_state(
+    pub fn test_server_state(
         generations: Arc<WarmupGenerations>,
         fast_cache: Arc<StaticFastCache>,
         response_cache: Arc<ResponseCache>,
@@ -843,6 +843,7 @@ mod tests {
                 Uri::from_static(path),
                 Query(FxHashMap::default()),
                 headers,
+                None,
             )
             .await
             .map_err(|error| format!("handle RSC navigation: {error}"))?;
@@ -958,6 +959,7 @@ mod tests {
                 "/slow".parse().expect("valid URI"),
                 Query(FxHashMap::default()),
                 HeaderMap::new(),
+                None,
             ),
         )
         .await;

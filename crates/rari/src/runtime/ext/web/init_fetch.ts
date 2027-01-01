@@ -354,6 +354,15 @@ applyToGlobal({
   EventSource: propNonEnumerableLazyLoaded(m => m.EventSource, lazyEventSource),
 })
 
+// `Headers` only hands appended fields back joined. The proxy's caching decision needs each one.
+Object.defineProperty(g, '~rariHeaderValues', {
+  value: (headers: Headers, name: string): string[] =>
+    lazyHeaders()
+      .headerListFromHeaders(headers)
+      .filter(([key]) => key.toLowerCase() === name)
+      .map(([, value]) => value),
+})
+
 Object.defineProperties(g.Deno, {
   HttpClient: {
     get() {

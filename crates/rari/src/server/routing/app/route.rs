@@ -5,7 +5,7 @@ use std::{cell::LazyCell, string::String, sync::Arc, time::Instant};
 use axum::{
     body,
     body::Body,
-    extract::{Query, State},
+    extract::{Extension, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header::CACHE_CONTROL},
     response::Response,
 };
@@ -57,7 +57,7 @@ use crate::{
                 path_validation::validate_safe_path,
             },
         },
-        middleware::request_context::RequestContext,
+        middleware::{proxy::SharedCacheBypass, request_context::RequestContext},
         routing::AppRouteMatch,
     },
 };
@@ -694,7 +694,9 @@ pub async fn handle_app_route(
     uri: Uri,
     Query(query_params): Query<FxHashMap<String, String>>,
     headers: HeaderMap,
+    bypass: Option<Extension<SharedCacheBypass>>,
 ) -> Result<Response, StatusCode> {
+    let bypass_shared_caches = bypass.is_some();
     let path = uri.path();
 
     if path.len() > 1 {
@@ -778,7 +780,8 @@ pub async fn handle_app_route(
 
     // Pages without getData can return before route matching and context setup.
     let mut deferred_fast_key = None;
-    if !warmup_publication_in_progress
+    if !bypass_shared_caches
+        && !warmup_publication_in_progress
         && matches!(render_mode, RenderMode::Ssr)
         && can_use_static_fast_cache(cookie_header)
     {
@@ -822,6 +825,11 @@ pub async fn handle_app_route(
     );
     if warmup_publication_in_progress {
         request_context.disable_cache_writes();
+    }
+    // The proxy overwrites Cache-Control on the way out, so the `no-store` this implies
+    // never reaches the client.
+    if bypass_shared_caches {
+        request_context.disable_cache_reads_and_writes();
     }
 
     let search_params = extract_search_params(query_params_for_cache.clone().unwrap_or_default());
@@ -869,6 +877,7 @@ pub async fn handle_app_route(
         _ => None,
     };
     let mut candidate = if !warmup_publication_in_progress
+        && request_context.response_cache_reads_allowed()
         && deferred_fast_key.is_none()
         && route_match.not_found.is_none()
     {
@@ -903,7 +912,7 @@ pub async fn handle_app_route(
                 PageData::NotFound => {
                     let has_response_cache_entry = if candidate.is_some() {
                         candidate.as_ref().is_some_and(Option::is_some)
-                    } else if let Some(key) = lookup_key.as_deref() {
+                    } else if !bypass_shared_caches && let Some(key) = lookup_key.as_deref() {
                         state.response_cache.candidate(key).await.is_some()
                     } else {
                         false
@@ -1795,7 +1804,12 @@ mod tests {
         time::Instant,
     };
 
-    use axum::http::{HeaderMap, HeaderValue, header::CACHE_CONTROL};
+    use axum::{
+        body::to_bytes,
+        extract::Extension,
+        http::{HeaderMap, HeaderValue, StatusCode, header::CACHE_CONTROL},
+        response::Response,
+    };
     use rustc_hash::FxHashMap;
 
     use super::{
@@ -1805,9 +1819,12 @@ mod tests {
         cached_response_from_unchanged_prebuilt, can_skip_metadata_validation,
         metadata_cache_hit_decision, response_cache_key,
     };
-    use crate::server::cache::{
-        handler::{CacheError, CacheHandler, SetOutcome},
-        response::{self, CacheConfig, RequestDataCheck, ResponseCache, StaticFastCache},
+    use crate::server::{
+        cache::{
+            handler::{CacheError, CacheHandler, SetOutcome},
+            response::{self, CacheConfig, RequestDataCheck, ResponseCache, StaticFastCache},
+        },
+        middleware::proxy::SharedCacheBypass,
     };
 
     #[derive(Debug)]
@@ -2437,6 +2454,7 @@ mod tests {
             Uri::from_static(path),
             Query(FxHashMap::<String, String>::default()),
             HeaderMap::new(),
+            None,
         )
         .await
         .map_err(|_| "handle deferred fast-cache route")?;
@@ -2453,15 +2471,20 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn deferred_fast_cache_survives_rsc_eviction_during_render_failure()
-    -> Result<(), &'static str> {
+    /// Requests a one-page route whose HTML is already held by the response cache and the fast
+    /// tier. A response cache of one entry evicts the HTML copy, leaving only the fast tier's.
+    async fn request_over_cached_copies(
+        path: &'static str,
+        page_source: &str,
+        response_cache_entries: usize,
+        has_page_data: bool,
+        bypass: Option<Extension<SharedCacheBypass>>,
+    ) -> Result<Response, &'static str> {
         use std::{sync::Arc, time::Instant};
 
         use axum::{
-            body::to_bytes,
             extract::{Query, State},
-            http::{HeaderMap, StatusCode, Uri, header::CACHE_CONTROL},
+            http::{HeaderMap, Uri, header::CACHE_CONTROL},
         };
         use bytes::Bytes;
         use tokio::{fs, sync::Mutex};
@@ -2481,24 +2504,16 @@ mod tests {
 
         static NEXT_ROUTE_ID: AtomicUsize = AtomicUsize::new(0);
 
-        let path = "/__deferred_fast_cache_route_test";
         let project_root = env::current_dir().map_err(|_| "read project root")?;
         let route_id = NEXT_ROUTE_ID.fetch_add(1, Ordering::Relaxed);
-        let route_file = format!("__deferred_fast_cache_route_{route_id}/page.tsx");
+        let route_file = format!("__cached_copies_route_{route_id}/page.tsx");
         let page_module = component_dist_path(&project_root.join("dist/server"), &route_file);
         let page_module_parent = page_module.parent().ok_or("page module has no parent")?;
         fs::create_dir_all(page_module_parent).await.map_err(|_| "create page module directory")?;
-        fs::write(
-            &page_module,
-            "export async function getData() { return { props: { cached: true } } }\n\
-             export async function generateMetadata() { return { title: 7 } }\n\
-             export default function Page() { throw new Error('forced page failure') }\n",
-        )
-        .await
-        .map_err(|_| "write page module")?;
+        fs::write(&page_module, page_source).await.map_err(|_| "write page module")?;
 
         let response_cache = Arc::new(response::ResponseCache::new(response::CacheConfig {
-            max_entries: 1,
+            max_entries: response_cache_entries,
             ..Default::default()
         }));
         let request_data_check = RequestDataCheck::NotRequired;
@@ -2546,7 +2561,7 @@ mod tests {
             content_type: "text/html; charset=utf-8".to_string(),
             cache_control: "public, max-age=60".to_string(),
             is_not_found: false,
-            has_page_data: true,
+            has_page_data,
             has_dynamic_metadata: true,
             request_data_check,
             tags: Vec::new(),
@@ -2560,11 +2575,16 @@ mod tests {
             10,
         );
 
-        assert!(response_cache.candidate(&response_key).await.is_none());
+        assert_eq!(
+            response_cache.candidate(&response_key).await.is_none(),
+            response_cache_entries == 1
+        );
         assert!(static_fast_cache.get(&fast_key).is_some());
 
         let runtime = Arc::new(JsExecutionRuntime::new(None));
-        let renderer = Arc::new(Mutex::new(RscRenderer::new(Arc::clone(&runtime))));
+        let mut renderer = RscRenderer::new(Arc::clone(&runtime));
+        renderer.initialize().await.map_err(|_| "initialize renderer")?;
+        let renderer = Arc::new(Mutex::new(renderer));
         let app_router = Arc::new(AppRouter::new(AppRouteManifest {
             routes: vec![AppRouteEntry {
                 path: path.to_string(),
@@ -2608,19 +2628,113 @@ mod tests {
             Uri::from_static(path),
             Query(FxHashMap::<String, String>::default()),
             HeaderMap::new(),
+            bypass,
         )
         .await
-        .map_err(|_| "handle deferred fast-cache route")?;
-        assert_eq!(route_response.status(), StatusCode::OK);
-        assert_eq!(route_response.headers()["x-cache"], "HIT");
-        assert_eq!(route_response.headers()[CACHE_CONTROL], "no-store");
-        let body = to_bytes(route_response.into_body(), usize::MAX)
-            .await
-            .map_err(|_| "read cached response body")?;
-        assert_eq!(body, Bytes::from_static(b"cached from fast tier"));
+        .map_err(|_| "handle cached-copies route")?;
 
         // component_dist_path uses shared dist/server, so only remove this test's file.
         fs::remove_file(&page_module).await.map_err(|_| "remove test page module")?;
+        Ok(route_response)
+    }
+
+    const FAILING_PAGE: &str = "export async function getData() { return { props: { cached: true } } }\n\
+         export async function generateMetadata() { return { title: 7 } }\n\
+         export default function Page() { throw new Error('forced page failure') }\n";
+
+    async fn body_text(response: Response) -> Result<String, &'static str> {
+        let body =
+            to_bytes(response.into_body(), usize::MAX).await.map_err(|_| "read response body")?;
+        String::from_utf8(body.to_vec()).map_err(|_| "response body is not UTF-8")
+    }
+
+    #[tokio::test]
+    async fn deferred_fast_cache_survives_rsc_eviction_during_render_failure()
+    -> Result<(), &'static str> {
+        let response = request_over_cached_copies(
+            "/__deferred_fast_cache_route_test",
+            FAILING_PAGE,
+            1,
+            true,
+            None,
+        )
+        .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-cache"], "HIT");
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        assert_eq!(body_text(response).await?, "cached from fast tier");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn render_failure_fallback_does_not_answer_a_bypassed_request() -> Result<(), &'static str>
+    {
+        let path = "/__bypass_render_failure_test";
+        let entries = response::CacheConfig::default().max_entries;
+
+        let unmarked = request_over_cached_copies(path, FAILING_PAGE, entries, true, None).await?;
+        assert_eq!(unmarked.headers()["x-cache"], "HIT");
+        assert_eq!(body_text(unmarked).await?, "html");
+
+        let marked = request_over_cached_copies(
+            path,
+            FAILING_PAGE,
+            entries,
+            true,
+            Some(Extension(SharedCacheBypass)),
+        )
+        .await?;
+        assert!(!marked.headers().contains_key("x-cache"));
+        let body = body_text(marked).await?;
+        assert!(body != "html" && body != "cached from fast tier", "{body}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn immediate_fast_tier_does_not_answer_a_bypassed_request() -> Result<(), &'static str> {
+        let path = "/__bypass_immediate_fast_tier_test";
+        let entries = response::CacheConfig::default().max_entries;
+
+        let unmarked = request_over_cached_copies(path, FAILING_PAGE, entries, false, None).await?;
+        assert_eq!(unmarked.headers()["x-cache"], "HIT");
+        assert_eq!(body_text(unmarked).await?, "cached from fast tier");
+
+        let marked = request_over_cached_copies(
+            path,
+            FAILING_PAGE,
+            entries,
+            false,
+            Some(Extension(SharedCacheBypass)),
+        )
+        .await?;
+        assert!(!marked.headers().contains_key("x-cache"));
+        let body = body_text(marked).await?;
+        assert!(body != "html" && body != "cached from fast tier", "{body}");
+        Ok(())
+    }
+
+    /// A cached copy of the page turns an unavailable not-found into a plain 404.
+    #[tokio::test]
+    async fn not_found_does_not_consult_the_cache_for_a_bypassed_request()
+    -> Result<(), &'static str> {
+        let path = "/__bypass_not_found_test";
+        let entries = response::CacheConfig::default().max_entries;
+        let page = "export async function getData() { markResponseUnavailable(47); return { notFound: true } }\n\
+             export default function Page() { return null }\n";
+
+        let unmarked = request_over_cached_copies(path, page, entries, true, None).await?;
+        assert_eq!(unmarked.status(), StatusCode::NOT_FOUND);
+
+        let marked = request_over_cached_copies(
+            path,
+            page,
+            entries,
+            true,
+            Some(Extension(SharedCacheBypass)),
+        )
+        .await?;
+        assert_eq!(marked.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(marked.headers()["retry-after"], "47");
         Ok(())
     }
 
@@ -2761,6 +2875,7 @@ mod tests {
             uri.clone(),
             Query(FxHashMap::<String, String>::default()),
             HeaderMap::new(),
+            None,
         )
         .await
         .map_err(|_| "handle streaming fallback route")?;
@@ -2782,6 +2897,7 @@ mod tests {
             uri.clone(),
             Query(FxHashMap::<String, String>::default()),
             headers,
+            None,
         )
         .await
         .map_err(|_| "handle gzip streaming fallback")?;
@@ -2799,6 +2915,7 @@ mod tests {
             uri,
             Query(FxHashMap::<String, String>::default()),
             headers,
+            None,
         )
         .await
         .map_err(|_| "handle conditional streaming fallback")?;

@@ -35,6 +35,128 @@ for (const [path, accept] of [
   })
 }
 
+for (const accept of ['text/html', 'text/x-component']) {
+  test(`a proxy private response stays out of the shared caches for ${accept}`, async ({
+    request,
+  }) => {
+    // A fresh query gives each run its own cache entry.
+    const path = `/proxy-p?run=${crypto.randomUUID()}`
+    const get = async (marked: boolean) => {
+      const response = await request.get(path, {
+        headers: { Accept: accept, ...(marked ? { 'x-proxy-private': '1' } : {}) },
+      })
+      expect(response.status()).toBe(200)
+      expect(response.headers()['content-type']).toContain(accept)
+      const marker = /proxy-render-[\da-f-]{36}/.exec(await response.text())?.[0]
+      expect(marker).toBeDefined()
+      return { marker, headers: response.headers() }
+    }
+    const getMarked = async () => {
+      const response = await get(true)
+      expect(response.headers['cache-control']).toBe('private, max-age=60')
+      expect(response.headers['x-cache']).not.toBe('HIT')
+      return response.marker
+    }
+
+    const first = await getMarked()
+    const second = await getMarked()
+    expect(second).not.toBe(first)
+
+    const unmarked = await get(false)
+    expect([first, second]).not.toContain(unmarked.marker)
+    const stored = await get(false)
+    expect(stored.headers['x-cache']).toBe('HIT')
+    expect(stored.marker).toBe(unmarked.marker)
+
+    expect(await getMarked()).not.toBe(unmarked.marker)
+
+    const afterMarked = await get(false)
+    expect(afterMarked.headers['x-cache']).toBe('HIT')
+    expect(afterMarked.marker).toBe(unmarked.marker)
+  })
+}
+
+for (const accept of ['text/html', 'text/x-component']) {
+  test(`a marked proxy rewrite stays out of the shared caches for ${accept}`, async ({
+    request,
+  }) => {
+    // A fresh user gives each run its own cache entry.
+    const user = crypto.randomUUID()
+    const get = async (path: string, headers: Readonly<Record<string, string>> = {}) => {
+      const response = await request.get(path, { headers: { Accept: accept, ...headers } })
+      expect(response.status()).toBe(200)
+      expect(response.headers()['content-type']).toContain(accept)
+      const body = await response.text()
+      expect(body).toContain(`proxy-user-${user}`)
+      const marker = /proxy-render-[\da-f-]{36}/.exec(body)?.[0]
+      expect(marker).toBeDefined()
+      return { marker, headers: response.headers() }
+    }
+    const getRewritten = async () => {
+      const response = await get('/proxy-p', { 'x-proxy-rewrite': user, 'x-proxy-private': '1' })
+      expect(response.headers['cache-control']).toBe('private, max-age=60')
+      expect(response.headers['x-cache']).not.toBe('HIT')
+      return response.marker
+    }
+
+    const rewritten = await getRewritten()
+
+    const direct = await get(`/proxy-p?u=${user}`)
+    expect(direct.marker).not.toBe(rewritten)
+    const stored = await get(`/proxy-p?u=${user}`)
+    expect(stored.headers['x-cache']).toBe('HIT')
+    expect(stored.marker).toBe(direct.marker)
+
+    expect(await getRewritten()).not.toBe(direct.marker)
+  })
+}
+
+for (const accept of ['text/html', 'text/x-component']) {
+  test(`a quoted comma in a proxy Cache-Control keeps the shared caches for ${accept}`, async ({
+    request,
+  }) => {
+    const path = `/proxy-p?run=${crypto.randomUUID()}`
+    const get = async () => {
+      const response = await request.get(path, {
+        headers: { 'Accept': accept, 'x-proxy-private': 'quoted' },
+      })
+      expect(response.headers()['cache-control']).toBe('public, max-age=60, ext="a, b"')
+      const marker = /proxy-render-[\da-f-]{36}/.exec(await response.text())?.[0]
+      expect(marker).toBeDefined()
+      return { marker, cache: response.headers()['x-cache'] }
+    }
+
+    const first = await get()
+    const second = await get()
+
+    expect(second).toEqual({ marker: first.marker, cache: 'HIT' })
+  })
+}
+
+for (const [kind, rewrite] of [
+  ['continued', false],
+  ['rewritten', true],
+] as const) {
+  test(`appended Cache-Control fields cannot hide private on a ${kind} request`, async ({
+    request,
+  }) => {
+    const id = crypto.randomUUID()
+    let previous: string | undefined
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await request.get(`/proxy-p?run=${id}`, {
+        headers: { 'x-proxy-private': 'appended', ...(rewrite ? { 'x-proxy-rewrite': id } : {}) },
+      })
+      expect(response.status()).toBe(200)
+      expect(response.headers()['cache-control']).toBe('ext="a, private, b"')
+      expect(response.headers()['x-cache']).not.toBe('HIT')
+      const marker = /proxy-render-[\da-f-]{36}/.exec(await response.text())?.[0]
+      expect(marker).toBeDefined()
+      expect(marker).not.toBe(previous)
+      previous = marker
+    }
+  })
+}
+
 test('getData availability and request data preserve shared cache boundaries', async ({
   request,
 }) => {
