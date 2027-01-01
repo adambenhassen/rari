@@ -344,6 +344,9 @@ function readBodyStatement(
 function readRules(proxy: FunctionNode): ProxyRule[] | null {
   if (proxy.generator || proxy.body == null) return null
   if (!proxy.params.every(param => param.type === 'Identifier')) return null
+  // The function's own name and parameters would shadow the globals the rules rely on.
+  const ownNames = [proxy.id?.name ?? '', ...proxy.params.map(param => param.name)]
+  if (ownNames.some(name => RESERVED_NAMES.has(name))) return null
   if (proxy.body.type !== 'BlockStatement') return isPass(proxy.body) ? [] : null
 
   const scope: ProxyScope = {

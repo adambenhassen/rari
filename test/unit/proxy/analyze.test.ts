@@ -616,6 +616,12 @@ describe('analyzeProxySource', () => {
     ['top-level code', `guard.install()\n${proxyWith(onPath)}`],
     ['a wrapped proxy', `export const proxy = withAuth(() => RariResponse.next())`],
     ['a re-exported proxy', `export { proxy } from './auth'`],
+    ['a request named URL', `export function proxy(URL) { ${onPath} }`],
+    ['a request named RariResponse', `export const proxy = (RariResponse) => { ${onPath} }`],
+    ['an event named URL', `export function proxy(request, URL) { ${onPath} }`],
+    ['an event named RariResponse', `export function proxy(request, RariResponse) { ${onPath} }`],
+    ['a function expression named URL', `export const proxy = function URL(request) { ${onPath} }`],
+    ['a default export named URL', `export default function URL(request) { ${onPath} }`],
     ['a syntax error', 'export function proxy( {'],
   ])('requires runtime for %s', (_, code) => {
     const analysis = analyzeProxySource(code)
