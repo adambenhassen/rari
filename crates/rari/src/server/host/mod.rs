@@ -166,8 +166,8 @@ impl Server {
             js_runtime.set_post_rebuild_hook(Arc::new(move |_idx, slot_runtime| {
                 let renderer_for_hook = Arc::clone(&renderer_for_hook);
                 Box::pin(async move {
-                    let renderer = renderer_for_hook.lock().await;
-                    renderer.resync_slot(slot_runtime).await
+                    renderer_for_hook.lock().await.resync_slot(Arc::clone(&slot_runtime)).await?;
+                    proxy::initialize_proxy_on_slot(slot_runtime.as_ref()).await
                 })
             }));
         }

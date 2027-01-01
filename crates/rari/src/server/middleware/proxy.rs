@@ -25,7 +25,7 @@ use tokio::fs;
 use tower::{Layer, Service};
 
 use crate::{
-    runtime::JsExecutionRuntime,
+    runtime::{JsExecutionRuntime, factory::JsRuntimeInterface},
     server::{cache::response::cache_control_rejection, config::Config, host::types::ServerState},
     utils::path::path_to_file_url,
 };
@@ -689,12 +689,40 @@ async fn resolve_rari_package_dir() -> Option<PathBuf> {
     }
 }
 
+const PROXY_INIT_SCRIPT_NAME: &str = "initialize_proxy_executor";
+
 #[expect(clippy::missing_errors_doc)]
 pub async fn initialize_proxy(state: &ServerState) -> Result<(), RariError> {
     if !requires_proxy_runtime()? {
         return Ok(());
     }
 
+    let init_script = proxy_init_script().await?;
+    let runtime = clone_renderer_runtime(state).await;
+
+    runtime.broadcast_script(PROXY_INIT_SCRIPT_NAME, &init_script).await.map_err(|e| {
+        tracing::error!("Failed to register proxy function: {}", e);
+        e
+    })
+}
+
+/// [`initialize_proxy`] for one rebuilt runtime slot, which has lost the registration.
+pub(crate) async fn initialize_proxy_on_slot(
+    runtime: &dyn JsRuntimeInterface,
+) -> Result<(), RariError> {
+    if !requires_proxy_runtime()? {
+        return Ok(());
+    }
+
+    let init_script = proxy_init_script().await?;
+    runtime
+        .execute_script(PROXY_INIT_SCRIPT_NAME.to_string(), init_script)
+        .await
+        .map_err(|e| RariError::internal(format!("Failed to register proxy function: {e}")))?;
+    Ok(())
+}
+
+async fn proxy_init_script() -> Result<String, RariError> {
     let Some(rari_pkg_dir) = resolve_rari_package_dir().await else {
         tracing::debug!("Proxy: rari package directory not found in node_modules");
         return Err(RariError::configuration(
@@ -736,9 +764,7 @@ pub async fn initialize_proxy(state: &ServerState) -> Result<(), RariError> {
     };
     let proxy_specifier = path_to_file_url(&proxy_absolute);
 
-    let runtime = clone_renderer_runtime(state).await;
-
-    let init_script = format!(
+    Ok(format!(
         r#"(async function() {{
             try {{
                 const {{ initializeProxyExecutor }} = await import("{executor_specifier}");
@@ -749,15 +775,10 @@ pub async fn initialize_proxy(state: &ServerState) -> Result<(), RariError> {
                 return {{ success: true }};
             }} catch (error) {{
                 console.error("[rari] Proxy: Failed to initialize:", error);
-                throw error;
+                return {{ "~error": true, message: String(error) }};
             }}
         }})()"#
-    );
-
-    runtime.broadcast_script("initialize_proxy_executor", &init_script).await.map_err(|e| {
-        tracing::error!("Failed to register proxy function: {}", e);
-        e
-    })
+    ))
 }
 
 #[cfg(test)]

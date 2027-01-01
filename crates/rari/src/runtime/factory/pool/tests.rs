@@ -4,8 +4,9 @@ use std::{
     pin::Pin,
     process,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc as std_mpsc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -16,7 +17,7 @@ use rustc_hash::FxHashSet;
 use serde_json::{Value, json};
 use tokio::{
     sync::{Mutex as AsyncMutex, Notify, mpsc},
-    task::yield_now,
+    task::{JoinHandle, yield_now},
     time::sleep,
 };
 
@@ -488,6 +489,105 @@ async fn probe_and_heal_keeps_unhealthy_when_rebuild_still_fails() -> Result<(),
     assert!(!pool.is_healthy(0), "slot must stay unhealthy when rebuild probe also fails");
     assert!(calls.load(Ordering::SeqCst) >= 1, "original probe should have executed");
     Ok(())
+}
+
+#[tokio::test]
+async fn failed_post_rebuild_resync_is_not_readmitted_on_a_bare_probe() {
+    let runtime = CountingRuntime::new(Arc::new(AtomicUsize::new(0)));
+    runtime.fail_script.store(true, Ordering::SeqCst);
+    let pool = pool_from_runtimes(vec![Arc::new(runtime)], DEFAULT_TIMEOUT_MS, 1);
+
+    let resyncs = Arc::new(AtomicUsize::new(0));
+    let resyncs_for_hook = Arc::clone(&resyncs);
+    pool.set_post_rebuild_hook(Arc::new(move |_idx, _runtime| {
+        let first = resyncs_for_hook.fetch_add(1, Ordering::SeqCst) == 0;
+        Box::pin(async move {
+            if first { Err(RariError::js_runtime("resync failed".to_string())) } else { Ok(()) }
+        })
+    }));
+
+    // A timeout quarantine: nothing has asked for a rebuild, the failed probe does.
+    pool.mark_unhealthy(0);
+    sleep(Duration::from_millis(5)).await;
+    pool.probe_and_heal().await;
+    assert!(!pool.is_healthy(0), "a slot that failed to resync must stay out of service");
+
+    sleep(Duration::from_millis(5)).await;
+    pool.probe_and_heal().await;
+    assert_eq!(resyncs.load(Ordering::SeqCst), 2, "the next heal must prepare the slot again");
+    assert!(pool.is_healthy(0), "a successful resync must re-admit the slot");
+}
+
+/// Picks the first healthy slot. On the first pick, another request quarantines that slot and
+/// its heal replaces the isolate before the picker reads it; the resync is left pending.
+struct HealDuringPick {
+    pool: OnceLock<Weak<JsRuntimePool>>,
+    raced: AtomicBool,
+    resync_entered: Mutex<std_mpsc::Receiver<()>>,
+    heal: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl PickStrategy for HealDuringPick {
+    #[expect(clippy::unwrap_used, reason = "a broken race fixture is a hard failure")]
+    fn pick(&self, healthy_indices: &[usize], _next: &AtomicUsize) -> Option<usize> {
+        let idx = healthy_indices.first().copied()?;
+        if !self.raced.swap(true, Ordering::SeqCst) {
+            let pool = self.pool.get().and_then(Weak::upgrade).unwrap();
+            pool.mark_unhealthy(idx);
+            *self.heal.lock().unwrap() =
+                Some(tokio::spawn(async move { pool.probe_and_heal().await }));
+            self.resync_entered.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        Some(idx)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(clippy::unwrap_used, reason = "a broken race fixture is a hard failure")]
+async fn pickers_never_hand_out_a_slot_whose_resync_is_pending() {
+    for streaming in [false, true] {
+        let broken = CountingRuntime::new(Arc::new(AtomicUsize::new(0)));
+        broken.fail_script.store(true, Ordering::SeqCst);
+        let spare = CountingRuntime::new(Arc::new(AtomicUsize::new(0)));
+        // No quarantine: the heal must find the slot eligible however quickly it starts.
+        let mut pool =
+            pool_from_runtimes(vec![Arc::new(broken), Arc::new(spare)], DEFAULT_TIMEOUT_MS, 0);
+
+        let (entered, resync_entered) = std_mpsc::channel();
+        let strategy = Arc::new(HealDuringPick {
+            pool: OnceLock::new(),
+            raced: AtomicBool::new(false),
+            resync_entered: Mutex::new(resync_entered),
+            heal: Mutex::new(None),
+        });
+        Arc::get_mut(&mut pool).unwrap().pick_strategy =
+            Arc::clone(&strategy) as Arc<dyn PickStrategy>;
+        strategy.pool.set(Arc::downgrade(&pool)).unwrap();
+
+        let release = Arc::new(Notify::new());
+        let release_for_hook = Arc::clone(&release);
+        pool.set_post_rebuild_hook(Arc::new(move |_idx, _runtime| {
+            entered.send(()).unwrap();
+            let release = Arc::clone(&release_for_hook);
+            Box::pin(async move {
+                release.notified().await;
+                Ok(())
+            })
+        }));
+
+        let picked = if streaming {
+            pool.pick_runtime_for_streaming().await.map(|(handle, _load)| handle.idx())
+        } else {
+            pool.pick_runtime().await.map(|handle| handle.idx())
+        };
+        assert!(!pool.is_healthy(0), "the resync must still be pending");
+        assert_eq!(picked.unwrap(), 1, "streaming: {streaming}");
+
+        release.notify_one();
+        let heal = strategy.heal.lock().unwrap().take().unwrap();
+        heal.await.unwrap();
+        assert!(pool.is_healthy(0), "the resynced slot must return to service");
+    }
 }
 
 #[tokio::test]

@@ -393,20 +393,18 @@ globalThis['~errors'].batch.push({{
                 })?;
         }
 
+        // The streaming pipeline below needs the full set, as at startup.
         let vendors = runtime
             .execute_script(
-                "<resync_load_react_server>".to_string(),
-                LOAD_RSC_VENDORS_SCRIPT.to_string(),
+                "resync_setup_react_vendors".to_string(),
+                LOAD_FULL_REACT_VENDORS_SCRIPT.to_string(),
             )
             .await
-            .map_err(|e| RariError::internal(format!("resync: load RSC vendors failed: {e}")))?;
-        if vendors.as_bool() == Some(false) {
-            let _ = runtime
-                .execute_script(
-                    "resync_setup_react_vendors".to_string(),
-                    LOAD_FULL_REACT_VENDORS_SCRIPT.to_string(),
-                )
-                .await?;
+            .map_err(|e| RariError::internal(format!("resync: load React vendors failed: {e}")))?;
+        if vendors.as_bool() != Some(true) {
+            return Err(RariError::internal(
+                "resync: React vendor modules failed to initialize".to_string(),
+            ));
         }
 
         for (name, script) in Self::pipeline_scripts(PipelineScripts::Streaming) {

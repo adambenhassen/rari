@@ -622,6 +622,9 @@ impl JsRuntimePool {
                     return;
                 }
             };
+            // Cleared only once the slot is prepared, so that a later heal does not re-admit a
+            // half-prepared isolate on a bare probe.
+            self.mark_needs_rebuild(idx);
             if self.probe_runtime(idx, &replacement, probe_timeout_ms).await
                 && self.runtime_still_installed(idx, &replacement)
             {
@@ -723,12 +726,22 @@ impl JsRuntimePool {
         tracing::info!("JS runtime pool setup_mode = {}", on);
     }
 
+    /// A picked slot can be quarantined and rebuilt before its runtime is read, so the
+    /// runtime is handed out only if the slot is still admissible for it.
+    fn pick_admitted(
+        &self,
+        pick: impl Fn() -> Option<usize>,
+    ) -> Option<(usize, Arc<dyn JsRuntimeInterface>)> {
+        (0..self.size()).find_map(|_| {
+            let idx = pick()?;
+            let runtime = self.runtime_at(idx)?;
+            self.slot_admissible_for_execute(idx, &runtime).then_some((idx, runtime))
+        })
+    }
+
     pub async fn pick_runtime(&self) -> Result<PooledRuntime, RariError> {
         self.probe_and_heal().await;
-        let idx = self.pick().ok_or_else(|| {
-            RariError::js_runtime("No healthy JS runtime available in pool".to_string())
-        })?;
-        let runtime = self.runtime_at(idx).ok_or_else(|| {
+        let (idx, runtime) = self.pick_admitted(|| self.pick()).ok_or_else(|| {
             RariError::js_runtime("No healthy JS runtime available in pool".to_string())
         })?;
         Ok(PooledRuntime::new(idx, runtime, self.timeout_ms))
@@ -761,10 +774,7 @@ impl JsRuntimePool {
         &self,
     ) -> Result<(PooledRuntime, StreamingSlotGuard), RariError> {
         self.probe_and_heal().await;
-        let idx = self.pick_least_busy().ok_or_else(|| {
-            RariError::js_runtime("No healthy JS runtime available in pool".to_string())
-        })?;
-        let runtime = self.runtime_at(idx).ok_or_else(|| {
+        let (idx, runtime) = self.pick_admitted(|| self.pick_least_busy()).ok_or_else(|| {
             RariError::js_runtime("No healthy JS runtime available in pool".to_string())
         })?;
         let load = self.stream_load.get(idx).cloned().ok_or_else(|| {

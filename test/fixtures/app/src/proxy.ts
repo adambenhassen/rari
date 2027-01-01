@@ -6,7 +6,7 @@ import { RariResponse } from 'rari'
  * or waits for a JS runtime.
  */
 export const config = {
-  matcher: '/proxy-p',
+  matcher: ['/proxy-p', '/old'],
 }
 
 // The executor checks the matcher again with URLPattern, which rari's runtime does not
@@ -24,6 +24,14 @@ if (!Reflect.has(globalThis, 'URLPattern')) {
 }
 
 export function proxy(request: RariRequest) {
+  // Holds the runtime past a short pool timeout, so the test can make the pool rebuild its slot.
+  const deadline = Date.now() + Number(request.headers.get('x-proxy-hold-ms') ?? 0)
+  while (Date.now() < deadline) {
+    // Busy on purpose: the isolate must not answer the heal probe.
+  }
+  if (new URL(request.url).pathname === '/old') {
+    return RariResponse.redirect(new URL('/new', request.url))
+  }
   // Stands in for a session: the test names the user whose page this request is rewritten to.
   const user = request.headers.get('x-proxy-rewrite')
   const response =

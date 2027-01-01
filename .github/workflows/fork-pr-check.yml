@@ -229,6 +229,7 @@ jobs:
           test/e2e/metrics.spec.ts
           test/e2e/response-encoding.spec.ts
           test/e2e/runtime-health.spec.ts
+          test/e2e/runtime-rebuild-proxy.spec.ts
           test/e2e/server-response.spec.ts
           test/e2e/stale-render.spec.ts
 
