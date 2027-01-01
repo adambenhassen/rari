@@ -530,6 +530,144 @@ describe('analyzeProxySource', () => {
     expect(analysis.rules).toEqual([])
   })
 
+  it('sends a plain block under a matcher to the runtime', () => {
+    const manifest = buildProxyManifest({
+      proxyFile: 'src/proxy.ts',
+      code: `
+        export const config = { matcher: '/admin/:path*' }
+        export function proxy() {
+          return new Response('Forbidden', { status: 403 })
+        }
+      `,
+      bundlePath: 'server/proxy_abc123.js',
+      generated: '2026-01-01T00:00:00.000Z',
+    })
+
+    expect(manifest).toEqual({
+      proxyFile: 'src/proxy.ts',
+      enabled: true,
+      generated: '2026-01-01T00:00:00.000Z',
+      rules: [],
+      requiresRuntime: true,
+      bundlePath: 'server/proxy_abc123.js',
+      matcher: '/admin/:path*',
+    })
+  })
+
+  const redirect = `return RariResponse.redirect(new URL('/b', request.url), 308)`
+  const onPath = `if (request.rariUrl.pathname === '/a') ${redirect}`
+  const proxyWith = (body: string) => `
+    export function proxy(request) {
+      ${body}
+      return RariResponse.next()
+    }
+  `
+
+  it.each([
+    [
+      'a redirect followed by a block on another path',
+      proxyWith(`${onPath}
+        if (request.rariUrl.pathname === '/admin') return new Response('Forbidden', { status: 403 })`),
+    ],
+    [
+      'a redirect nested inside another condition',
+      proxyWith(`if (request.method === 'POST') { ${onPath} }`),
+    ],
+    [
+      'a helper that may return a response',
+      proxyWith(`${onPath}
+        const blocked = guard(request)
+        if (blocked) return blocked`),
+    ],
+    [
+      'a returned helper call',
+      `export function proxy(request) { ${onPath}\n return guard(request) }`,
+    ],
+    [
+      'an unconditional Response.redirect',
+      `export function proxy() { return Response.redirect('/b') }`,
+    ],
+    [
+      'a pass that shields a later rule',
+      proxyWith(`if (request.rariUrl.pathname === '/a') return\n ${onPath}`),
+    ],
+    ['a condition on another object', proxyWith(`if (other.pathname === '/a') ${redirect}`)],
+    ['an undeclared pathname', proxyWith(`if (pathname === '/a') ${redirect}`)],
+    [
+      'a pathname rebuilt from the request',
+      proxyWith(`const pathname = request.rariUrl.pathname.toLowerCase()
+        if (pathname === '/a') ${redirect}`),
+    ],
+    [
+      'a source a rule would widen',
+      proxyWith(`if (request.rariUrl.pathname === '/a/') ${redirect}`),
+    ],
+    [
+      'a protocol-relative destination',
+      proxyWith(`if (request.rariUrl.pathname === '/a')
+        return RariResponse.redirect(new URL('//other.test/b', request.url))`),
+    ],
+    [
+      'a non-redirect status',
+      proxyWith(`if (request.rariUrl.pathname === '/a')
+        return RariResponse.redirect(new URL('/b', request.url), 403)`),
+    ],
+    ['a replaced RariResponse', `import { RariResponse } from './mine'\n${proxyWith(onPath)}`],
+    ['top-level code', `guard.install()\n${proxyWith(onPath)}`],
+    ['a wrapped proxy', `export const proxy = withAuth(() => RariResponse.next())`],
+    ['a re-exported proxy', `export { proxy } from './auth'`],
+    ['a syntax error', 'export function proxy( {'],
+  ])('requires runtime for %s', (_, code) => {
+    const analysis = analyzeProxySource(code)
+    expect(analysis.requiresRuntime).toBe(true)
+    expect(analysis.rules).toEqual([])
+  })
+
+  it.each([
+    ['a typed config', `export const config: ProxyConfig = { matcher: '/admin/:path*' }`],
+    ['a specifier export', `const config = { matcher: '/admin/:path*' }\nexport { config }`],
+    ['a renamed export', `const other = { matcher: '/admin/:path*' }\nexport { other as config }`],
+    ['a star re-export', `export * from './proxy-config'`],
+    ['a computed config', `export const config = makeConfig()`],
+    [
+      'a commented-out config before a typed one',
+      `// export const config = { matcher: '/old' }\nexport const config: ProxyConfig = { matcher: '/admin' }`,
+    ],
+    ['a prototype matcher', `export const config = { __proto__: { matcher: '/admin' } }`],
+    ['a repeated matcher', `export const config = { matcher: '/a', matcher: '/admin' }`],
+  ])('never applies rules outside the matcher of %s', (_, configCode) => {
+    const analysis = analyzeProxySource(`${configCode}\n${proxyWith(onPath)}`)
+    expect(analysis.requiresRuntime).toBe(true)
+    expect(analysis.rules).toEqual([])
+    expect(analysis.matcher).toBeUndefined()
+  })
+
+  it.each([
+    ['satisfies', `export const config = { matcher: '/a' } satisfies ProxyConfig`],
+    ['as const', `export const config = { matcher: '/a' } as const`],
+  ])('reads the matcher of a config with %s', (_, configCode) => {
+    const analysis = analyzeProxySource(`${configCode}\n${proxyWith(onPath)}`)
+    expect(analysis.requiresRuntime).toBe(false)
+    expect(analysis.matcher).toBe('/a')
+  })
+
+  it.each([
+    ['an arrow function', `export const proxy = (request) => { ${onPath} }`],
+    ['a default export', `export default function proxy(request) { ${onPath} }`],
+    [
+      'imports from rari and types',
+      `import type { RariRequest } from 'rari'
+       import { RariResponse } from 'rari'
+       export async function proxy(request: RariRequest) { ${onPath}\n return RariResponse.next() }`,
+    ],
+  ])('keeps static rules for %s', (_, code) => {
+    const analysis = analyzeProxySource(code)
+    expect(analysis.requiresRuntime).toBe(false)
+    expect(analysis.rules).toEqual([
+      { source: '/a', type: 'redirect', destination: '/b', permanent: true },
+    ])
+  })
+
   it('buildProxyManifest omits bundlePath for static proxies', () => {
     const manifest = buildProxyManifest({
       proxyFile: 'src/proxy.ts',

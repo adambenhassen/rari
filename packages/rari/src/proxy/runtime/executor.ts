@@ -16,11 +16,11 @@ function getProxyConfig(module: Readonly<Record<string, unknown>>): ProxyConfig 
 export async function initializeProxyExecutor(proxyModulePath: string, rariRequestPath: string) {
   try {
     const proxyModule: unknown = await import(proxyModulePath)
-    if (!isRecord(proxyModule) || !isFunction(proxyModule.proxy)) {
+    const proxyFn = isRecord(proxyModule) ? (proxyModule.proxy ?? proxyModule.default) : undefined
+    if (!isRecord(proxyModule) || !isFunction(proxyFn)) {
       console.error('[rari] Proxy: proxy function not found in module')
       return false
     }
-    const proxyFn = proxyModule.proxy
     const proxyConfig = getProxyConfig(proxyModule)
     const requestModule: unknown = await import(rariRequestPath)
     if (!isRecord(requestModule) || !isFunction(requestModule.RariRequest)) {
