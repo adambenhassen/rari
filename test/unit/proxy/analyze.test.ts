@@ -599,6 +599,16 @@ describe('analyzeProxySource', () => {
         if (pathname === '/a') ${redirect}`),
     ],
     [
+      'a sticky trailing slash strip',
+      proxyWith(`const pathname = request.rariUrl.pathname.replace(/\\/$/y, '')
+        if (pathname === '/a') ${redirect}`),
+    ],
+    [
+      'a sticky global trailing slash strip',
+      proxyWith(`const pathname = request.rariUrl.pathname.replace(/\\/+$/gy, '')
+        if (pathname === '/a') ${redirect}`),
+    ],
+    [
       'a source a rule would widen',
       proxyWith(`if (request.rariUrl.pathname === '/a/') ${redirect}`),
     ],
@@ -665,6 +675,12 @@ describe('analyzeProxySource', () => {
       `import type { RariRequest } from 'rari'
        import { RariResponse } from 'rari'
        export async function proxy(request: RariRequest) { ${onPath}\n return RariResponse.next() }`,
+    ],
+    [
+      'a global trailing slash strip',
+      `export function proxy(request) {
+         if (request.rariUrl.pathname.replace(/\\/+$/g, '') === '/a') ${redirect}
+       }`,
     ],
   ])('keeps static rules for %s', (_, code) => {
     const analysis = analyzeProxySource(code)

@@ -18,6 +18,8 @@ const RESERVED_NAMES = new Set(['RariResponse', 'URL', 'undefined'])
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
 
 const TRAILING_SLASH_PATTERNS = new Set(['\\/$', '\\/+$'])
+// Others, such as sticky, can leave the trailing slash in place.
+const TRAILING_SLASH_FLAGS = new Set(['', 'g'])
 
 // A rule matches its source with slashes collapsed and trimmed, so only this form is exact.
 const CANONICAL_SOURCE_REGEX = /^(?:\/|(?:\/[^/]+)+)$/
@@ -207,7 +209,9 @@ function readPathname(node: ESTree.Expression, scope: ProxyScope): boolean | nul
   if (callee.type !== 'MemberExpression' || callee.computed || callee.optional) return null
   if (callee.property.type !== 'Identifier' || callee.property.name !== 'replace') return null
   if (pattern.type !== 'Literal' || !('regex' in pattern)) return null
-  if (!TRAILING_SLASH_PATTERNS.has(pattern.regex.pattern)) return null
+  const { regex } = pattern
+  if (!TRAILING_SLASH_PATTERNS.has(regex.pattern) || !TRAILING_SLASH_FLAGS.has(regex.flags))
+    return null
   if (replacement.type === 'SpreadElement' || readString(replacement) !== '') return null
   return readPathname(callee.object, scope) == null ? null : true
 }
