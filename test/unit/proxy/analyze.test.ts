@@ -633,6 +633,14 @@ describe('analyzeProxySource', () => {
     ['a function expression named URL', `export const proxy = function URL(request) { ${onPath} }`],
     ['a default export named URL', `export default function URL(request) { ${onPath} }`],
     ['a syntax error', 'export function proxy( {'],
+    ['a binding that reads itself', `export const value = value\n${proxyWith(onPath)}`],
+    ['a read of a later binding', `const first = second\nconst second = 1\n${proxyWith(onPath)}`],
+    ['a read of an unknown name', `export const value = missing\n${proxyWith(onPath)}`],
+    ['an object holding an unbound name', `const value = { value }\n${proxyWith(onPath)}`],
+    [
+      'a read of a type-only import',
+      `import type { RariRequest } from 'rari'\nconst value = RariRequest\n${proxyWith(onPath)}`,
+    ],
   ])('requires runtime for %s', (_, code) => {
     const analysis = analyzeProxySource(code)
     expect(analysis.requiresRuntime).toBe(true)
@@ -681,6 +689,14 @@ describe('analyzeProxySource', () => {
       `export function proxy(request) {
          if (request.rariUrl.pathname.replace(/\\/+$/g, '') === '/a') ${redirect}
        }`,
+    ],
+    [
+      'reads of names already bound',
+      `import { RariResponse } from 'rari'
+       const first = 1
+       const second = [first, undefined, RariResponse, helper]
+       function helper() {}
+       ${proxyWith(onPath)}`,
     ],
   ])('keeps static rules for %s', (_, code) => {
     const analysis = analyzeProxySource(code)

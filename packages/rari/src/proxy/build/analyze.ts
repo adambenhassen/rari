@@ -61,29 +61,33 @@ function dottedName(node: ESTree.Node): string | null {
     : `${object}.${node.property.name}`
 }
 
-/** Whether evaluating the expression on module load can do nothing but make a value. */
-function isInert(node: ESTree.Expression): boolean {
+/**
+ * Whether evaluating the expression on module load can do nothing but make a value.
+ * Reading a name that is not in `bound` may throw.
+ */
+function isInert(node: ESTree.Expression, bound: ReadonlySet<string>): boolean {
   const value = unwrapType(node)
-  if (value.type === 'ObjectExpression') return value.properties.every(isInertProperty)
+  if (value.type === 'ObjectExpression')
+    return value.properties.every(property => isInertProperty(property, bound))
   if (value.type === 'ArrayExpression') {
     return value.elements.every(
-      element => element == null || (element.type !== 'SpreadElement' && isInert(element)),
+      element => element == null || (element.type !== 'SpreadElement' && isInert(element, bound)),
     )
   }
   if (value.type === 'TemplateLiteral') return value.expressions.length === 0
   if (value.type === 'UnaryExpression')
     return value.operator === '-' && value.argument.type === 'Literal'
+  if (value.type === 'Identifier') return bound.has(value.name)
   return (
     value.type === 'Literal' ||
-    value.type === 'Identifier' ||
     value.type === 'ArrowFunctionExpression' ||
     value.type === 'FunctionExpression'
   )
 }
 
-function isInertProperty(property: ESTree.ObjectPropertyKind): boolean {
-  if (property.type !== 'SpreadElement') return !property.computed && isInert(property.value)
-  return property.argument.type === 'ObjectExpression' && isInert(property.argument)
+function isInertProperty(property: ESTree.ObjectPropertyKind, bound: ReadonlySet<string>): boolean {
+  if (property.type !== 'SpreadElement') return !property.computed && isInert(property.value, bound)
+  return property.argument.type === 'ObjectExpression' && isInert(property.argument, bound)
 }
 
 function propertyKey(property: ESTree.ObjectPropertyKind): string | null {
@@ -389,31 +393,59 @@ function isKnownImport(statement: ESTree.ImportDeclaration): boolean {
   )
 }
 
+interface ModuleScope {
+  readonly proxies: FunctionNode[]
+  /** Names that can be read at this point of the module load. */
+  readonly bound: Set<string>
+}
+
+/** Names the module can read before running any of its statements. */
+function hoistedNames(statement: ESTree.Statement | ESTree.Directive): string[] {
+  if (statement.type === 'ImportDeclaration') {
+    if (statement.importKind === 'type') return []
+    return statement.specifiers
+      .filter(specifier => specifier.type !== 'ImportSpecifier' || specifier.importKind !== 'type')
+      .map(specifier => specifier.local.name)
+  }
+  const declaration =
+    statement.type === 'ExportNamedDeclaration' || statement.type === 'ExportDefaultDeclaration'
+      ? statement.declaration
+      : statement
+  return declaration?.type === 'FunctionDeclaration' && declaration.id != null
+    ? [declaration.id.name]
+    : []
+}
+
 function readVariable(
   { id, init }: ESTree.VariableDeclarator,
   exported: boolean,
-  proxies: FunctionNode[],
+  scope: ModuleScope,
 ): boolean {
   if (id.type !== 'Identifier' || RESERVED_NAMES.has(id.name)) return false
-  if (!exported || id.name !== 'proxy') return init == null || isInert(init)
+  if (exported && id.name === 'proxy') {
+    const proxy = asFunction(init)
+    if (proxy == null) return false
+    scope.proxies.push(proxy)
+  } else if (init != null && !isInert(init, scope.bound)) {
+    return false
+  }
 
-  const proxy = asFunction(init)
-  if (proxy != null) proxies.push(proxy)
-  return proxy != null
+  scope.bound.add(id.name)
+  return true
 }
 
 /** Collects the proxy functions a declaration exports; `false` if it may do anything else. */
 function readDeclaration(
   declaration: ESTree.Statement | ESTree.Directive,
   exported: boolean,
-  proxies: FunctionNode[],
+  scope: ModuleScope,
 ): boolean {
   if (declaration.type === 'VariableDeclaration') {
-    return declaration.declarations.every(declarator => readVariable(declarator, exported, proxies))
+    return declaration.declarations.every(declarator => readVariable(declarator, exported, scope))
   }
   if (declaration.type === 'FunctionDeclaration') {
     const name = declaration.id?.name ?? ''
-    if (exported && name === 'proxy') proxies.push(declaration)
+    if (exported && name === 'proxy') scope.proxies.push(declaration)
     return !RESERVED_NAMES.has(name)
   }
   return (
@@ -425,7 +457,7 @@ function readDeclaration(
 
 function readStatement(
   statement: ESTree.Statement | ESTree.Directive,
-  proxies: FunctionNode[],
+  scope: ModuleScope,
 ): boolean {
   if (statement.type === 'EmptyStatement') return true
   if (statement.type === 'ExpressionStatement')
@@ -433,18 +465,22 @@ function readStatement(
   if (statement.type === 'ImportDeclaration') return isKnownImport(statement)
   if (statement.type === 'ExportDefaultDeclaration') {
     const proxy = asFunction(statement.declaration)
-    if (proxy != null) proxies.push(proxy)
+    if (proxy != null) scope.proxies.push(proxy)
     return proxy != null
   }
-  if (statement.type !== 'ExportNamedDeclaration') return readDeclaration(statement, false, proxies)
+  if (statement.type !== 'ExportNamedDeclaration') return readDeclaration(statement, false, scope)
   if (statement.exportKind === 'type') return true
-  return statement.declaration != null && readDeclaration(statement.declaration, true, proxies)
+  return statement.declaration != null && readDeclaration(statement.declaration, true, scope)
 }
 
 /** The rules that do everything the module's proxy does, or `null` if there are none. */
 function readStaticRules(program: ESTree.Program): ProxyRule[] | null {
-  const proxies: FunctionNode[] = []
-  if (!program.body.every(statement => readStatement(statement, proxies))) return null
+  const scope: ModuleScope = {
+    proxies: [],
+    bound: new Set(['undefined', ...program.body.flatMap(hoistedNames)]),
+  }
+  if (!program.body.every(statement => readStatement(statement, scope))) return null
+  const { proxies } = scope
   if (proxies.length > 1) return null
   return proxies.length === 0 ? [] : readRules(proxies[0])
 }
