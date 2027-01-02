@@ -220,6 +220,7 @@ declare global {
           componentId: string,
           skipGlobalBinding?: boolean,
         ) => Promise<unknown>
+        usableExports: (moduleNamespace: Readonly<Record<string, unknown>>) => string[]
       }
       cookies?: () => unknown
       headers?: () => unknown

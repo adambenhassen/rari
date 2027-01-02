@@ -5,6 +5,7 @@ interface ComponentRegistrationResult {
   error?: string
   hasDefault?: boolean
   exportCount?: number
+  exports?: string[]
 }
 
 interface ModuleNamespace {
@@ -35,24 +36,23 @@ function bindComponentGlobal(
   return null
 }
 
-function bindDefaultOrFirstExport(
+/** The export that supplies the component: the default, else the first function. */
+function componentExport(
   moduleNamespace: Readonly<ModuleNamespace>,
-  componentId: string,
   isApiRoute: boolean,
   isServerAction: boolean,
-): ComponentRegistrationResult | null {
-  if (moduleNamespace.default != null && typeof moduleNamespace.default === 'function') {
-    return bindComponentGlobal(componentId, moduleNamespace.default)
-  }
-  if (isApiRoute || isServerAction) return null
+): string | undefined {
+  if (typeof moduleNamespace.default === 'function') return 'default'
+  if (isApiRoute || isServerAction) return undefined
+  return Object.keys(moduleNamespace).find(key => typeof moduleNamespace[key] === 'function')
+}
 
-  const exports = Object.values(moduleNamespace).filter(v => typeof v === 'function')
-  if (exports.length > 0) return bindComponentGlobal(componentId, exports[0])
-
-  return {
-    success: false,
-    error: `No default export or function exports found in component ${componentId}`,
-  }
+/** The exports a render can use: functions, and objects such as `memo` components or `metadata`. */
+function usableExports(moduleNamespace: Readonly<ModuleNamespace>): string[] {
+  return Object.entries(moduleNamespace).flatMap(([name, value]) => {
+    if (typeof value === 'function') return [name]
+    return typeof value === 'object' && value != null ? [`${name} (object)`] : []
+  })
 }
 
 function warnExportCollision(
@@ -104,14 +104,20 @@ async function registerComponent(
     const isApiRoute = componentId.includes('/route') || componentId.startsWith('api/')
     const isServerAction = componentId.startsWith('actions/')
 
+    const exports = usableExports(moduleNamespace)
+
     if (!skipGlobalBinding) {
-      const bindError = bindDefaultOrFirstExport(
-        moduleNamespace,
-        componentId,
-        isApiRoute,
-        isServerAction,
-      )
-      if (bindError != null) return bindError
+      const supplier = componentExport(moduleNamespace, isApiRoute, isServerAction)
+      if (supplier != null) {
+        const bindError = bindComponentGlobal(componentId, moduleNamespace[supplier])
+        if (bindError != null) return bindError
+        exports.push(`${supplier} as component`)
+      } else if (!isApiRoute && !isServerAction) {
+        return {
+          success: false,
+          error: `No default export or function exports found in component ${componentId}`,
+        }
+      }
     }
 
     const rari = (g['~rari'] ??= {})
@@ -130,6 +136,7 @@ async function registerComponent(
       success: true,
       hasDefault: moduleNamespace.default != null,
       exportCount: Object.keys(moduleNamespace).length,
+      exports,
     }
   } catch (error) {
     console.error(`Failed to register component ${componentId}:`, error)
@@ -142,4 +149,5 @@ async function registerComponent(
 
 ;(g['~rari'] ??= {}).componentLoader = {
   registerComponent,
+  usableExports,
 }

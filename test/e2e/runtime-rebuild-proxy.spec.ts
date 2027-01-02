@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process'
 import { cp, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join, resolve as resolvePath } from 'node:path'
+import { dirname, join, resolve as resolvePath } from 'node:path'
 import process from 'node:process'
 import { expect, test } from '@playwright/test'
 import { getBinaryPath } from '../../packages/rari/src/cli/platform'
@@ -109,7 +109,7 @@ const REDIRECT = { status: 307, location: expect.stringMatching(/\/new$/) }
 
 type Server = Readonly<Awaited<ReturnType<typeof startServer>>>
 
-async function bundleOf(server: Server, idPrefix: string) {
+async function bundleOf(server: Pick<Server, 'app'>, idPrefix: string) {
   const components = await componentsOf(server)
   const path = components.find(([id]) => id.startsWith(idPrefix))?.[1].bundlePath ?? ''
   expect(path, idPrefix).not.toBe('')
@@ -135,7 +135,7 @@ function isManifest(value: unknown): value is Manifest {
   return typeof value === 'object' && value != null && 'components' in value
 }
 
-async function componentsOf(server: Server) {
+async function componentsOf(server: Pick<Server, 'app'>) {
   const source = await readFile(join(server.app, 'dist/server/manifest.json'), 'utf8')
   const manifest: unknown = JSON.parse(source)
   if (!isManifest(manifest)) throw new Error('No components in the server manifest')
@@ -183,6 +183,8 @@ type Damage = Readonly<{
   damaged: (source: string) => string
   /** What the log has to name. */
   cause: readonly RegExp[]
+  /** Changes `dist` before startup. */
+  prepare?: (dist: string) => Promise<void>
 }>
 
 const notRestored = (name: string) => new RegExp(`resync: not restored: .*${name}`)
@@ -191,7 +193,7 @@ const NO_EXPORTS = () => 'export {}'
 
 /** Damages a file the slot is loaded from, forces a rebuild, then restores it for a later heal. */
 async function completesAfter(request: APIRequestContext, damage: Damage) {
-  const server = await startServer()
+  const server = await startServer({ prepare: damage.prepare })
   const context = () => `${damage.name}\n${server.logs()}`
   try {
     // The warmup runtime loads from the same files, so they stay until it is done.
@@ -224,6 +226,15 @@ async function completesAfter(request: APIRequestContext, damage: Damage) {
   } finally {
     await server.stop()
   }
+}
+
+/** Makes the about page one without a default export, which a named export then supplies. */
+async function withNamedPage(dist: string) {
+  const path = await bundleOf({ app: dirname(dist) }, 'app/about/page')
+  await writeFile(
+    join(dist, path),
+    "export function Standalone() { return 'This is the about page' }",
+  )
 }
 
 /** Breaks the proxy bundle, forces a rebuild, then puts the bundle back for a later heal. */
@@ -350,6 +361,35 @@ test.describe('Runtime slot rebuild', () => {
         name: 'SSR bundle without exports',
         pathOf: async server => ssrBundleOf(server, SSR_MODULE),
         damaged: NO_EXPORTS,
+        cause: [notRestored(`SSR module ${SSR_MODULE}#AboutTemplateClient`)],
+      }),
+    ])
+  })
+
+  test('keeps a slot out of service until the exports startup used are usable', async ({
+    request,
+  }) => {
+    test.setTimeout(150_000)
+    await Promise.all([
+      // The helper would be bound as the page.
+      completesAfter(request, {
+        name: 'page bundle that exports only a metadata helper',
+        pathOf: async server => bundleOf(server, 'app/about/page'),
+        damaged: () => 'export function generateMetadata() { return {} }',
+        cause: [notRestored('component app/about/page[^ ,#]*#default')],
+      }),
+      // Everything startup used is still there, but another export would supply the page.
+      completesAfter(request, {
+        name: 'page that another export would supply',
+        prepare: withNamedPage,
+        pathOf: async server => bundleOf(server, 'app/about/page'),
+        damaged: source => `${source}\nexport function Aside() { return null }`,
+        cause: [notRestored('component app/about/page[^ ,#]*#Standalone as component')],
+      }),
+      completesAfter(request, {
+        name: 'SSR component that is null',
+        pathOf: async server => ssrBundleOf(server, SSR_MODULE),
+        damaged: () => 'export const AboutTemplateClient = null',
         cause: [notRestored(`SSR module ${SSR_MODULE}#AboutTemplateClient`)],
       }),
     ])

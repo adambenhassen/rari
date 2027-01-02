@@ -25,8 +25,8 @@ use crate::{
 const DIST_DIR: &str = "dist";
 pub const SERVER_MANIFEST_PATH: &str = "dist/server/manifest.json";
 
-/// What a load of the built app put on its target: each part and callable export by name, and the
-/// content that has to be the same on a rebuilt slot.
+/// What a load of the built app put on its target: each part and usable export by name, the export
+/// that supplies each component, and the content that has to be the same on a rebuilt slot.
 pub(crate) type Loaded = FxHashSet<String>;
 
 /// Where the built app is loaded.
@@ -48,7 +48,7 @@ impl LoadTarget<'_> {
         }
     }
 
-    /// Runs an async registration script and returns the exports it made callable. Fails unless
+    /// Runs an async registration script and returns the exports it names. Fails unless
     /// every run reports success.
     async fn register(self, name: &str, code: &str) -> Result<Vec<String>, RariError> {
         let results = match self {
@@ -1067,7 +1067,8 @@ impl ComponentLoader {
                             globalThis['~rari'].ssrModules[fullId] = mod;
                         }}
 
-                        return {{ success: true, exports: exports.filter(name => name in mod) }};
+                        const usable = globalThis['~rari'].componentLoader.usableExports(mod);
+                        return {{ success: true, exports: usable }};
                     }} catch (e) {{
                         console.error('[rari] SSR: Failed to import module ' + {path} + ':', e?.message || e);
                         throw e instanceof Error ? e : new Error(String(e?.message || e));
@@ -1180,7 +1181,7 @@ mod tests {
     }
 
     #[test]
-    fn registration_names_each_callable_export() {
+    fn registration_names_each_export() {
         let mut loaded = Loaded::default();
         let result = json!({ "success": true, "exports": ["reset"] });
         let exports = registered_exports(&result).unwrap_or_default();
