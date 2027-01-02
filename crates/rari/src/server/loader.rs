@@ -1,9 +1,9 @@
 #![expect(clippy::missing_errors_doc, clippy::too_many_lines)]
-use std::{future::Future, path::Path, pin::Pin};
+use std::{future::Future, hash::BuildHasher, path::Path, pin::Pin};
 
 use cow_utils::CowUtils;
 use rari_error::RariError;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxBuildHasher, FxHashSet};
 use serde_json::Value;
 use tokio::fs;
 
@@ -17,6 +17,7 @@ use crate::{
             extract_component_id, has_use_client_directive, has_use_server_directive,
             is_server_action_module, wrap_server_action_module,
         },
+        middleware::proxy::script_error,
     },
     utils::path::path_to_file_url,
 };
@@ -24,7 +25,8 @@ use crate::{
 const DIST_DIR: &str = "dist";
 pub const SERVER_MANIFEST_PATH: &str = "dist/server/manifest.json";
 
-/// What a load of the built app put on its target, by name.
+/// What a load of the built app put on its target: each part and callable export by name, and the
+/// content that has to be the same on a rebuilt slot.
 pub(crate) type Loaded = FxHashSet<String>;
 
 /// Where the built app is loaded.
@@ -46,6 +48,22 @@ impl LoadTarget<'_> {
         }
     }
 
+    /// Runs an async registration script and returns the exports it made callable. Fails unless
+    /// every run reports success.
+    async fn register(self, name: &str, code: &str) -> Result<Vec<String>, RariError> {
+        let results = match self {
+            Self::Pool(runtime) => runtime.broadcast_script_results(name, code).await?,
+            Self::Slot(slot) => {
+                vec![slot.execute_script(name.to_string(), code.to_string()).await?]
+            }
+        };
+        let mut exports = Vec::new();
+        for result in &results {
+            exports = registered_exports(result)?;
+        }
+        Ok(exports)
+    }
+
     async fn add_module(self, specifier: &str, code: String) -> Result<(), RariError> {
         match self {
             Self::Pool(runtime) => runtime.add_module_to_loader(specifier, code).await,
@@ -62,6 +80,22 @@ impl LoadTarget<'_> {
             }
         }
     }
+}
+
+/// A script that rejects or does not settle comes back from the runtime as a value too, so only an
+/// explicit success counts.
+fn registered_exports(result: &Value) -> Result<Vec<String>, RariError> {
+    if result.get("success").and_then(Value::as_bool) != Some(true) {
+        let cause = script_error(result).unwrap_or("registration did not report success");
+        return Err(RariError::js_execution(cause.to_string()));
+    }
+    let exports = result.get("exports").and_then(Value::as_array).into_iter().flatten();
+    Ok(exports.filter_map(Value::as_str).map(String::from).collect())
+}
+
+fn record(loaded: &mut Loaded, part: String, exports: &[String]) {
+    loaded.extend(exports.iter().map(|export| format!("{part}#{export}")));
+    loaded.insert(part);
 }
 
 #[non_exhaustive]
@@ -200,6 +234,7 @@ impl ComponentLoader {
                                                     chunks: [],
                                                 }};
                                                 globalThis['~rari'].ssrModules[{component_id_json}] = moduleNamespace;
+                                                const exports = [];
                                                 for (const [key, value] of Object.entries(moduleNamespace)) {{
                                                     if (typeof value === 'function') {{
                                                         const fullId = {component_id_json} + '#' + key;
@@ -209,9 +244,10 @@ impl ComponentLoader {
                                                             chunks: [],
                                                         }};
                                                         globalThis['~rari'].ssrModules[fullId] = moduleNamespace;
+                                                        exports.push(key);
                                                     }}
                                                 }}
-                                                return {{ success: true }};
+                                                return {{ success: true, exports }};
                                             }} catch (error) {{
                                                 console.error("Failed to register server action " + {component_id_json}, error);
                                                 throw error;
@@ -220,14 +256,14 @@ impl ComponentLoader {
                     );
 
                     match target
-                        .run_script(
+                        .register(
                             &format!("register_action_{}.js", component_id.cow_replace('/', "_")),
                             &action_registration_script,
                         )
                         .await
                     {
-                        Ok(()) => {
-                            loaded.insert(format!("server action {component_id}"));
+                        Ok(exports) => {
+                            record(loaded, format!("server action {component_id}"), &exports);
                         }
                         Err(e) => {
                             tracing::error!(
@@ -252,14 +288,14 @@ impl ComponentLoader {
                     );
 
                     match target
-                        .run_script(
+                        .register(
                             &format!("register_{}.js", component_id.cow_replace('/', "_")),
                             &registration_script,
                         )
                         .await
                     {
-                        Ok(()) => {
-                            loaded.insert(format!("component {component_id}"));
+                        Ok(exports) => {
+                            record(loaded, format!("component {component_id}"), &exports);
                         }
                         Err(e) => {
                             tracing::error!(
@@ -1031,7 +1067,7 @@ impl ComponentLoader {
                             globalThis['~rari'].ssrModules[fullId] = mod;
                         }}
 
-                        return true;
+                        return {{ success: true, exports: exports.filter(name => name in mod) }};
                     }} catch (e) {{
                         console.error('[rari] SSR: Failed to import module ' + {path} + ':', e?.message || e);
                         throw e instanceof Error ? e : new Error(String(e?.message || e));
@@ -1043,15 +1079,13 @@ impl ComponentLoader {
             );
 
             match target
-                .run_script(
+                .register(
                     &format!("ssr_load_{}.js", module_path.cow_replace('/', "_")),
                     &register_script,
                 )
                 .await
             {
-                Ok(()) => {
-                    loaded.insert(format!("SSR module {module_path}"));
-                }
+                Ok(exports) => record(loaded, format!("SSR module {module_path}"), &exports),
                 Err(e) => tracing::error!("Failed to load SSR module {}: {}", module_path, e),
             }
         }
@@ -1085,7 +1119,9 @@ impl ComponentLoader {
         target.run_script("init_client_reference_manifest", &init_script).await.map_err(|e| {
             RariError::internal(format!("Failed to initialize client reference manifest: {e}"))
         })?;
-        loaded.insert("client reference manifest".to_string());
+        // By content: an emptied or replaced manifest still runs.
+        let fingerprint = FxBuildHasher.hash_one(&manifest_content);
+        loaded.insert(format!("client reference manifest {fingerprint:016x}"));
 
         Ok(())
     }
@@ -1100,27 +1136,57 @@ impl ComponentLoader {
             .and_then(|value| value.as_str())
             .or_else(|| Config::get().and_then(|config| config.use_cache.build_id.as_deref()));
 
-        let Some(build_id) = build_id else {
-            return Ok(());
-        };
+        if let Some(build_id) = build_id {
+            let build_id_json =
+                serde_json::to_string(build_id).unwrap_or_else(|_| "\"development\"".to_string());
 
-        let build_id_json =
-            serde_json::to_string(build_id).unwrap_or_else(|_| "\"development\"".to_string());
+            let init_script = format!(
+                r"(function() {{
+                    if (!globalThis['~rari']) {{
+                        globalThis['~rari'] = {{}};
+                    }}
+                    globalThis['~rari'].useCacheBuildId = {build_id_json};
+                }})()"
+            );
 
-        let init_script = format!(
-            r"(function() {{
-                if (!globalThis['~rari']) {{
-                    globalThis['~rari'] = {{}};
-                }}
-                globalThis['~rari'].useCacheBuildId = {build_id_json};
-            }})()"
-        );
-
-        target.run_script("init_use_cache_build_id", &init_script).await.map_err(|e| {
-            RariError::internal(format!("Failed to initialize use cache build id: {e}"))
-        })?;
-        loaded.insert("use-cache build id".to_string());
+            target.run_script("init_use_cache_build_id", &init_script).await.map_err(|e| {
+                RariError::internal(format!("Failed to initialize use cache build id: {e}"))
+            })?;
+        }
+        // Named even when there is none: another id on a rebuilt slot changes the cache keys.
+        loaded.insert(format!("use-cache build id {:?}", build_id.unwrap_or_default()));
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn registration_counts_only_an_explicit_success() {
+        for (result, cause) in [
+            (json!({ "~promiseError": true, "error": "Error: boom" }), "Error: boom"),
+            (json!({ "~timeoutError": "Promise did not resolve in time" }), "did not resolve"),
+            (json!({ "success": false }), "did not report success"),
+            (json!(null), "did not report success"),
+        ] {
+            let outcome = registered_exports(&result);
+            assert!(outcome.is_err_and(|error| error.to_string().contains(cause)), "{result}");
+        }
+    }
+
+    #[test]
+    fn registration_names_each_callable_export() {
+        let mut loaded = Loaded::default();
+        let result = json!({ "success": true, "exports": ["reset"] });
+        let exports = registered_exports(&result).unwrap_or_default();
+        record(&mut loaded, "server action todo".to_string(), &exports);
+        let mut names: Vec<_> = loaded.into_iter().collect();
+        names.sort();
+        assert_eq!(names, ["server action todo", "server action todo#reset"]);
     }
 }

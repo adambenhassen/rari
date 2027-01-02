@@ -616,7 +616,7 @@ fn own_response(proxy_response: ProxyResponse) -> Option<Response> {
 }
 
 /// The error of a call that rejected or did not settle, which the runtime returns as a value.
-fn script_error(value: &serde_json::Value) -> Option<&str> {
+pub(crate) fn script_error(value: &serde_json::Value) -> Option<&str> {
     value
         .get("~timeoutError")
         .or_else(|| value.get("~promiseError").and_then(|_| value.get("error")))

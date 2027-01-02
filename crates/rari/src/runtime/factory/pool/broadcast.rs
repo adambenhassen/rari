@@ -1,12 +1,15 @@
 use std::{
     future::Future,
+    mem,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
 use component_ops::{build_invalidate_script, invalidate_script_name, load_component_code};
 use futures::future::join_all;
+use parking_lot::Mutex;
 use rari_error::RariError;
+use serde_json::Value;
 use tokio::time;
 
 use super::{
@@ -169,6 +172,38 @@ impl JsRuntimePool {
             },
         )
         .await
+    }
+
+    /// Runs the script on every healthy slot and returns what each resolved to. A slot whose
+    /// script rejects stays healthy: the value says so, and judging it is the caller's.
+    pub async fn broadcast_script_results(
+        &self,
+        script_name: &str,
+        script_code: &str,
+    ) -> Result<Vec<Value>, RariError> {
+        let results = Arc::new(Mutex::new(Vec::new()));
+        self.broadcast_to_healthy(
+            default_slot_error,
+            |total, errors: &[String]| {
+                default_aggregate_error(
+                    &format!("Failed to broadcast script {script_name}"),
+                    total,
+                    errors,
+                )
+            },
+            |_idx, runtime: DynRuntime| {
+                let results = Arc::clone(&results);
+                let script =
+                    runtime.execute_script(script_name.to_string(), script_code.to_string());
+                async move {
+                    let result = script.await?;
+                    results.lock().push(result);
+                    Ok(())
+                }
+            },
+        )
+        .await?;
+        Ok(mem::take(&mut *results.lock()))
     }
 
     pub async fn broadcast_add_module_to_loader(

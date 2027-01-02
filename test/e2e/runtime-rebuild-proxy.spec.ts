@@ -159,34 +159,62 @@ async function runServerAction(request: APIRequestContext, server: Server) {
 
 const RESET = { status: 200, body: expect.stringContaining('Test Server Actions') }
 
-/** Removes a file the slot is loaded from, forces a rebuild, then puts it back for a later heal. */
-async function completesAfter(
-  request: APIRequestContext,
-  missing: string,
-  pathOf: (server: Server) => Promise<string>,
-) {
+type SsrManifest = Readonly<Record<string, Readonly<{ bundlePath: string }>>>
+
+function isSsrManifest(value: unknown): value is SsrManifest {
+  return typeof value === 'object' && value != null
+}
+
+async function ssrBundleOf(server: Server, id: string) {
+  const source = await readFile(join(server.app, 'dist/ssr/manifest.json'), 'utf8')
+  const manifest: unknown = JSON.parse(source)
+  const entries = isSsrManifest(manifest) ? Object.entries(manifest) : []
+  const path = entries.find(([key]) => key === id)?.[1].bundlePath ?? ''
+  expect(path, id).not.toBe('')
+  return path
+}
+
+const SSR_MODULE = 'src/app/about/template-client.tsx'
+
+type Damage = Readonly<{
+  name: string
+  /** The file under `dist` that a rebuilt slot reads, and what it holds while damaged. */
+  pathOf: (server: Server) => Promise<string>
+  damaged: (source: string) => string
+  /** What the log has to name. */
+  cause: readonly RegExp[]
+}>
+
+const notRestored = (name: string) => new RegExp(`resync: not restored: .*${name}`)
+
+const NO_EXPORTS = () => 'export {}'
+
+/** Damages a file the slot is loaded from, forces a rebuild, then restores it for a later heal. */
+async function completesAfter(request: APIRequestContext, damage: Damage) {
   const server = await startServer()
-  const context = () => `${missing}\n${server.logs()}`
+  const context = () => `${damage.name}\n${server.logs()}`
   try {
     // The warmup runtime loads from the same files, so they stay until it is done.
     await expect.poll(server.logs, { timeout: 60_000 }).toContain('Cache warmup: Completed')
     const before = await getAbout(request, server)
-    const file = join(server.app, 'dist', await pathOf(server))
+    const file = join(server.app, 'dist', await damage.pathOf(server))
     const source = await readFile(file, 'utf8')
-    await rm(file)
+    const damaged = damage.damaged(source)
+    expect(damaged, damage.name).not.toBe(source)
+    await writeFile(file, damaged)
 
     await getOld(request, server.origin, HOLD_MS)
     await getOld(request, server.origin)
     const health = await request.get(`${server.origin}/_rari/health/runtime`)
 
     expect(health.status(), context()).toBe(503)
-    expect(server.logs(), context()).toMatch(new RegExp(`resync: not restored: .*${missing}`))
+    for (const cause of damage.cause) expect(server.logs(), context()).toMatch(cause)
 
     await writeFile(file, source)
     // The next heal attempt comes after the quarantine.
     await expect
       .poll(async () => (await request.get(`${server.origin}/_rari/health/runtime`)).status(), {
-        message: missing,
+        message: damage.name,
         timeout: 60_000,
         intervals: [2000],
       })
@@ -300,21 +328,55 @@ test.describe('Runtime slot rebuild', () => {
     }
   })
 
-  test('keeps a slot out of service until it has all of the app back', async ({ request }) => {
+  test('keeps a slot out of service until its bundles export all of the app', async ({
+    request,
+  }) => {
     test.setTimeout(150_000)
     // Side by side for the same reason as the proxy cases above.
     await Promise.all([
-      completesAfter(request, 'component app/about/page', async server =>
-        bundleOf(server, 'app/about/page'),
-      ),
-      completesAfter(request, 'server action components/todo/actions', async server =>
-        bundleOf(server, 'components/todo/actions'),
-      ),
-      // Gone as a whole, so nothing in it fails to load: only startup knows it was there.
-      completesAfter(request, 'client reference manifest', async () =>
-        Promise.resolve('server/client-reference-manifest.json'),
-      ),
-      completesAfter(request, 'SSR module ', async () => Promise.resolve('ssr/manifest.json')),
+      completesAfter(request, {
+        name: 'page bundle without exports',
+        pathOf: async server => bundleOf(server, 'app/about/page'),
+        damaged: NO_EXPORTS,
+        cause: [notRestored('component app/about/page')],
+      }),
+      completesAfter(request, {
+        name: 'action bundle without exports',
+        pathOf: async server => bundleOf(server, 'components/todo/actions'),
+        damaged: NO_EXPORTS,
+        cause: [notRestored('server action components/todo/actions[^ ,]*#resetTodos')],
+      }),
+      completesAfter(request, {
+        name: 'SSR bundle without exports',
+        pathOf: async server => ssrBundleOf(server, SSR_MODULE),
+        damaged: NO_EXPORTS,
+        cause: [notRestored(`SSR module ${SSR_MODULE}#AboutTemplateClient`)],
+      }),
+    ])
+  })
+
+  test('keeps a slot out of service until it loads what startup loaded', async ({ request }) => {
+    test.setTimeout(150_000)
+    await Promise.all([
+      completesAfter(request, {
+        name: 'SSR bundle that rejects on import',
+        pathOf: async server => ssrBundleOf(server, SSR_MODULE),
+        damaged: () => "throw new Error('broken SSR bundle')\nexport {}",
+        cause: [/broken SSR bundle/, notRestored(`SSR module ${SSR_MODULE},`)],
+      }),
+      // Both still parse and run, so only what startup loaded tells them apart.
+      completesAfter(request, {
+        name: 'empty client reference manifest',
+        pathOf: async () => Promise.resolve('server/client-reference-manifest.json'),
+        damaged: () => '{}',
+        cause: [notRestored('client reference manifest')],
+      }),
+      completesAfter(request, {
+        name: 'empty use-cache build id',
+        pathOf: async () => Promise.resolve('server/manifest.json'),
+        damaged: source => source.replace(/("useCacheBuildId":\s*)"[^"]+"/, '$1""'),
+        cause: [notRestored('use-cache build id')],
+      }),
     ])
   })
 

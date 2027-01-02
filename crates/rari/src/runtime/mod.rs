@@ -322,6 +322,14 @@ impl JsExecutionRuntime {
         self.pool.broadcast_script(script_name, script_code).await
     }
 
+    pub async fn broadcast_script_results(
+        &self,
+        script_name: &str,
+        script_code: &str,
+    ) -> Result<Vec<Value>, RariError> {
+        self.pool.broadcast_script_results(script_name, script_code).await
+    }
+
     pub async fn add_module_to_loader(
         &self,
         specifier: &str,
