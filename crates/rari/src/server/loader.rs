@@ -1,5 +1,5 @@
 #![expect(clippy::missing_errors_doc, clippy::too_many_lines)]
-use std::{future::Future, hash::BuildHasher, path::Path, pin::Pin};
+use std::{fmt, future::Future, hash::BuildHasher, path::Path, pin::Pin};
 
 use cow_utils::CowUtils;
 use rari_error::RariError;
@@ -25,9 +25,34 @@ use crate::{
 const DIST_DIR: &str = "dist";
 pub const SERVER_MANIFEST_PATH: &str = "dist/server/manifest.json";
 
-/// What a load of the built app put on its target: each part and usable export by name, the export
-/// that supplies each component, and the content that has to be the same on a rebuilt slot.
-pub(crate) type Loaded = FxHashSet<String>;
+/// One thing a load of the built app put on its target, which a rebuilt slot has to get too.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Entry {
+    /// A component, server action or SSR module that registered.
+    Part(String),
+    /// A usable export of a part, or the export that supplies its component.
+    Export { part: String, export: String },
+    /// By content: an emptied or replaced manifest still runs.
+    ClientReferenceManifest(u64),
+    /// Recorded by every load from the server manifest, with an empty id when there is none.
+    UseCacheBuildId(String),
+}
+
+impl fmt::Display for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Part(part) => f.write_str(part),
+            Self::Export { part, export } => write!(f, "{part}#{export}"),
+            Self::ClientReferenceManifest(fingerprint) => {
+                write!(f, "client reference manifest {fingerprint:016x}")
+            }
+            Self::UseCacheBuildId(id) => write!(f, "use-cache build id {id:?}"),
+        }
+    }
+}
+
+/// What a load of the built app put on its target.
+pub(crate) type Loaded = FxHashSet<Entry>;
 
 /// Where the built app is loaded.
 #[derive(Clone, Copy)]
@@ -93,9 +118,16 @@ fn registered_exports(result: &Value) -> Result<Vec<String>, RariError> {
     Ok(exports.filter_map(Value::as_str).map(String::from).collect())
 }
 
-fn record(loaded: &mut Loaded, part: String, exports: &[String]) {
-    loaded.extend(exports.iter().map(|export| format!("{part}#{export}")));
-    loaded.insert(part);
+/// The only writer of [`Loaded`].
+fn record(loaded: &mut Loaded, entry: Entry) {
+    loaded.insert(entry);
+}
+
+fn record_part(loaded: &mut Loaded, part: String, exports: Vec<String>) {
+    for export in exports {
+        record(loaded, Entry::Export { part: part.clone(), export });
+    }
+    record(loaded, Entry::Part(part));
 }
 
 #[non_exhaustive]
@@ -135,9 +167,15 @@ impl ComponentLoader {
     ) -> Result<(), RariError> {
         // Read again rather than kept: a server that never rebuilds a slot holds no manifest.
         let manifest = Self::load_server_manifest_file().await?;
+        if manifest.is_none()
+            && startup.iter().any(|entry| matches!(entry, Entry::UseCacheBuildId(_)))
+        {
+            return Err(RariError::internal(format!("resync: {SERVER_MANIFEST_PATH} is missing")));
+        }
         let restored = Self::load_built_app(LoadTarget::Slot(slot), manifest.as_ref()).await?;
 
-        let mut missing: Vec<&str> = startup.difference(&restored).map(String::as_str).collect();
+        let mut missing: Vec<String> =
+            startup.difference(&restored).map(ToString::to_string).collect();
         if missing.is_empty() {
             return Ok(());
         }
@@ -263,7 +301,7 @@ impl ComponentLoader {
                         .await
                     {
                         Ok(exports) => {
-                            record(loaded, format!("server action {component_id}"), &exports);
+                            record_part(loaded, format!("server action {component_id}"), exports);
                         }
                         Err(e) => {
                             tracing::error!(
@@ -295,7 +333,7 @@ impl ComponentLoader {
                         .await
                     {
                         Ok(exports) => {
-                            record(loaded, format!("component {component_id}"), &exports);
+                            record_part(loaded, format!("component {component_id}"), exports);
                         }
                         Err(e) => {
                             tracing::error!(
@@ -1086,7 +1124,7 @@ impl ComponentLoader {
                 )
                 .await
             {
-                Ok(exports) => record(loaded, format!("SSR module {module_path}"), &exports),
+                Ok(exports) => record_part(loaded, format!("SSR module {module_path}"), exports),
                 Err(e) => tracing::error!("Failed to load SSR module {}: {}", module_path, e),
             }
         }
@@ -1120,9 +1158,8 @@ impl ComponentLoader {
         target.run_script("init_client_reference_manifest", &init_script).await.map_err(|e| {
             RariError::internal(format!("Failed to initialize client reference manifest: {e}"))
         })?;
-        // By content: an emptied or replaced manifest still runs.
         let fingerprint = FxBuildHasher.hash_one(&manifest_content);
-        loaded.insert(format!("client reference manifest {fingerprint:016x}"));
+        record(loaded, Entry::ClientReferenceManifest(fingerprint));
 
         Ok(())
     }
@@ -1155,7 +1192,7 @@ impl ComponentLoader {
             })?;
         }
         // Named even when there is none: another id on a rebuilt slot changes the cache keys.
-        loaded.insert(format!("use-cache build id {:?}", build_id.unwrap_or_default()));
+        record(loaded, Entry::UseCacheBuildId(build_id.unwrap_or_default().to_string()));
 
         Ok(())
     }
@@ -1185,8 +1222,8 @@ mod tests {
         let mut loaded = Loaded::default();
         let result = json!({ "success": true, "exports": ["reset"] });
         let exports = registered_exports(&result).unwrap_or_default();
-        record(&mut loaded, "server action todo".to_string(), &exports);
-        let mut names: Vec<_> = loaded.into_iter().collect();
+        record_part(&mut loaded, "server action todo".to_string(), exports);
+        let mut names: Vec<_> = loaded.iter().map(ToString::to_string).collect();
         names.sort();
         assert_eq!(names, ["server action todo", "server action todo#reset"]);
     }

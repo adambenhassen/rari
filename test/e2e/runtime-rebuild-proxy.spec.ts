@@ -180,7 +180,8 @@ type Damage = Readonly<{
   name: string
   /** The file under `dist` that a rebuilt slot reads, and what it holds while damaged. */
   pathOf: (server: Server) => Promise<string>
-  damaged: (source: string) => string
+  /** `undefined` removes the file. */
+  damaged: (source: string) => string | undefined
   /** What the log has to name. */
   cause: readonly RegExp[]
   /** Changes `dist` before startup. */
@@ -203,7 +204,7 @@ async function completesAfter(request: APIRequestContext, damage: Damage) {
     const source = await readFile(file, 'utf8')
     const damaged = damage.damaged(source)
     expect(damaged, damage.name).not.toBe(source)
-    await writeFile(file, damaged)
+    await (damaged === undefined ? rm(file) : writeFile(file, damaged))
 
     await getOld(request, server.origin, HOLD_MS)
     await getOld(request, server.origin)
@@ -416,6 +417,12 @@ test.describe('Runtime slot rebuild', () => {
         pathOf: async () => Promise.resolve('server/manifest.json'),
         damaged: source => source.replace(/("useCacheBuildId":\s*)"[^"]+"/, '$1""'),
         cause: [notRestored('use-cache build id')],
+      }),
+      completesAfter(request, {
+        name: 'missing server manifest',
+        pathOf: async () => Promise.resolve('server/manifest.json'),
+        damaged: () => undefined,
+        cause: [/resync: dist\/server\/manifest\.json is missing/],
       }),
     ])
   })
