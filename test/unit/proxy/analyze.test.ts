@@ -638,6 +638,14 @@ describe('analyzeProxySource', () => {
     ['a read of an unknown name', `export const value = missing\n${proxyWith(onPath)}`],
     ['an object holding an unbound name', `const value = { value }\n${proxyWith(onPath)}`],
     [
+      'a spread that invokes a getter',
+      `const value = { ...{ get key() { throw new Error() } } }\n${proxyWith(onPath)}`,
+    ],
+    [
+      'a nested spread that invokes a getter',
+      `const value = { ...{ ...{ get key() { throw new Error() } } } }\n${proxyWith(onPath)}`,
+    ],
+    [
       'a read of a type-only import',
       `import type { RariRequest } from 'rari'\nconst value = RariRequest\n${proxyWith(onPath)}`,
     ],

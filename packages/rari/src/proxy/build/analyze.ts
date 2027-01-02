@@ -87,7 +87,14 @@ function isInert(node: ESTree.Expression, bound: ReadonlySet<string>): boolean {
 
 function isInertProperty(property: ESTree.ObjectPropertyKind, bound: ReadonlySet<string>): boolean {
   if (property.type !== 'SpreadElement') return !property.computed && isInert(property.value, bound)
-  return property.argument.type === 'ObjectExpression' && isInert(property.argument, bound)
+  // Copying a property runs its getter.
+  return (
+    property.argument.type === 'ObjectExpression' &&
+    property.argument.properties.every(
+      copied => copied.type === 'SpreadElement' || copied.kind === 'init',
+    ) &&
+    isInert(property.argument, bound)
+  )
 }
 
 function propertyKey(property: ESTree.ObjectPropertyKind): string | null {
