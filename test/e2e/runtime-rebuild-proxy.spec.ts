@@ -107,7 +107,7 @@ async function getOld(request: APIRequestContext, origin: string, holdMs = 0) {
 
 const REDIRECT = { status: 307, location: expect.stringMatching(/\/new$/) }
 
-type Server = Awaited<ReturnType<typeof startServer>>
+type Server = Readonly<Awaited<ReturnType<typeof startServer>>>
 
 async function bundleOf(server: Server, idPrefix: string) {
   const components = await componentsOf(server)
@@ -127,14 +127,18 @@ async function getAbout(request: APIRequestContext, server: Server) {
   return { status: response.status(), body: (await response.text()).replaceAll(run, '') }
 }
 
-async function readManifest<T>(server: Server, path: string) {
-  return JSON.parse(await readFile(join(server.app, 'dist', path), 'utf8')) as T
+type Manifest = Readonly<{
+  components: Readonly<Record<string, Readonly<{ bundlePath: string }>>>
+}>
+
+function isManifest(value: unknown): value is Manifest {
+  return typeof value === 'object' && value != null && 'components' in value
 }
 
 async function componentsOf(server: Server) {
-  const manifest = await readManifest<{
-    components: Record<string, { bundlePath: string }>
-  }>(server, 'server/manifest.json')
+  const source = await readFile(join(server.app, 'dist/server/manifest.json'), 'utf8')
+  const manifest: unknown = JSON.parse(source)
+  if (!isManifest(manifest)) throw new Error('No components in the server manifest')
   return Object.entries(manifest.components)
 }
 
@@ -181,10 +185,11 @@ async function completesAfter(
     await writeFile(file, source)
     // The next heal attempt comes after the quarantine.
     await expect
-      .poll(
-        async () => (await request.get(`${server.origin}/_rari/health/runtime`)).status(),
-        { message: missing, timeout: 60_000, intervals: [2000] },
-      )
+      .poll(async () => (await request.get(`${server.origin}/_rari/health/runtime`)).status(), {
+        message: missing,
+        timeout: 60_000,
+        intervals: [2000],
+      })
       .toBe(200)
     expect(await getAbout(request, server), context()).toEqual(before)
     expect(await runServerAction(request, server), context()).toMatchObject(RESET)
