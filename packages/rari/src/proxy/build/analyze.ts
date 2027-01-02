@@ -1,7 +1,7 @@
 // oxlint-disable typescript/prefer-readonly-parameter-types -- parser AST nodes
 import type { ESTree } from 'vite-plus'
 import type { ProxyManifest, ProxyRule } from '@/proxy/http/types'
-import { parseSync } from 'vite-plus'
+import { parseSync, Visitor } from 'vite-plus'
 
 // A proxy is skipped at runtime only when every node of its module is one this file
 // understands. Anything else, known to matter or not, sends the request to the proxy.
@@ -28,6 +28,9 @@ const CANONICAL_SOURCE_REGEX = /^(?:\/|(?:\/[^/]+)+)$/
 // or a rooted path, in printable ASCII without spaces or backslashes.
 const DESTINATION_PREFIX_REGEX = /^(?:https?:\/\/|\/(?!\/))/
 const UNSAFE_DESTINATION_CHAR_REGEX = /[^\x21-\x7E]|\\/
+// Stands in for the request's origin, which the build does not know.
+const PARSE_BASE = 'http://rari.invalid'
+const REPEATED_SLASH_REGEX = /\/{2,}/g
 
 export interface ProxyAnalysis {
   readonly requiresRuntime: boolean
@@ -176,6 +179,17 @@ function findMatcherProperty(
   return matcher
 }
 
+/** Whether the module has `name` in more places than the `expected` ones that define it. */
+function isNamedElsewhere(program: ESTree.Program, name: string, expected: number): boolean {
+  const places = new Set<number>()
+  new Visitor({
+    Identifier(node) {
+      if (node.name === name) places.add(node.start)
+    },
+  }).visit(program)
+  return places.size > expected
+}
+
 function readConfigMatcher(program: ESTree.Program): MatcherRead {
   const exports = program.body.filter(statement => exportsName(statement, 'config'))
   if (exports.length === 0) return { readable: true }
@@ -184,8 +198,6 @@ function readConfigMatcher(program: ESTree.Program): MatcherRead {
   const declaration =
     statement.type === 'ExportNamedDeclaration' ? statement.declaration : undefined
   if (exports.length > 1 || declaration?.type !== 'VariableDeclaration') return { readable: false }
-  if (declaration.declarations.length !== 1) return { readable: false }
-
   const config = constInitializer(statement, 'config')
   if (config?.type !== 'ObjectExpression') return { readable: false }
 
@@ -193,10 +205,16 @@ function readConfigMatcher(program: ESTree.Program): MatcherRead {
   if (property === undefined) return { readable: true }
   if (property === null) return { readable: false }
 
+  // Code that names the config can change its matcher.
+  if (isNamedElsewhere(program, 'config', 1)) return { readable: false }
+
   const value = property.shorthand
     ? program.body.map(entry => constInitializer(entry, 'matcher')).find(init => init != null)
     : property.value
   const matcher = value == null ? null : readMatcherValue(value)
+  // An array bound to its own name can also be changed through that name.
+  if (property.shorthand && Array.isArray(matcher) && isNamedElsewhere(program, 'matcher', 2))
+    return { readable: false }
   return matcher == null ? { readable: false } : { readable: true, matcher }
 }
 
@@ -284,7 +302,16 @@ function readDestination(node: ESTree.Expression, scope: ProxyScope): string | n
 
   const destination = readString(target)
   if (destination == null || !DESTINATION_PREFIX_REGEX.test(destination)) return null
-  return UNSAFE_DESTINATION_CHAR_REGEX.test(destination) ? null : destination
+  if (UNSAFE_DESTINATION_CHAR_REGEX.test(destination)) return null
+  return URL.canParse(destination, PARSE_BASE) ? destination : null
+}
+
+/** Whether URL parsing, which the proxy's destination goes through, leaves it as written. */
+function isParsed(destination: string): boolean {
+  const url = new URL(destination, PARSE_BASE)
+  return (
+    destination === (destination.startsWith('/') ? url.href.slice(url.origin.length) : url.href)
+  )
 }
 
 function readAction(node: ESTree.Expression, scope: ProxyScope): RuleAction | null {
@@ -298,8 +325,9 @@ function readAction(node: ESTree.Expression, scope: ProxyScope): RuleAction | nu
   if (destination == null) return null
 
   const callee = dottedName(node.callee)
+  // The server routes a rewrite rule's destination as written.
   if (callee === 'RariResponse.rewrite')
-    return count === 1 ? { type: 'rewrite', destination } : null
+    return count === 1 && isParsed(destination) ? { type: 'rewrite', destination } : null
   if (callee !== 'RariResponse.redirect') return null
 
   if (count === 1) return { type: 'redirect', destination, permanent: false }
@@ -355,6 +383,23 @@ function readBodyStatement(
   return statement.declarations.every(declarator => declarePathname(declarator, scope)) ? [] : null
 }
 
+/** How the server reads a request path before it compares it with a rule source. */
+function toRulePath(pathname: string): string {
+  const collapsed = pathname.replace(REPEATED_SLASH_REGEX, '/')
+  return collapsed.length > 1 && collapsed.endsWith('/') ? collapsed.slice(0, -1) : collapsed
+}
+
+/** Whether a redirect lands on another spelling of a source, which the rule matches again. */
+function redirectsOntoRule(rules: readonly ProxyRule[]): boolean {
+  const sources = new Set(rules.map(rule => rule.source))
+  return rules.some(({ type, destination }) => {
+    if (type !== 'redirect' || destination == null) return false
+    const { pathname } = new URL(destination, PARSE_BASE)
+    const matched = toRulePath(pathname)
+    return matched !== pathname && sources.has(matched)
+  })
+}
+
 /** The rules that do everything the proxy function does, or `null` if there are none. */
 function readRules(proxy: FunctionNode): ProxyRule[] | null {
   if (proxy.generator || proxy.body == null) return null
@@ -377,7 +422,7 @@ function readRules(proxy: FunctionNode): ProxyRule[] | null {
     rules.push(...added)
   }
 
-  return rules
+  return redirectsOntoRule(rules) ? null : rules
 }
 
 function asFunction(node: ESTree.Node | null | undefined): FunctionNode | null {

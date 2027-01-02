@@ -633,6 +633,32 @@ describe('analyzeProxySource', () => {
     ['a function expression named URL', `export const proxy = function URL(request) { ${onPath} }`],
     ['a default export named URL', `export default function URL(request) { ${onPath} }`],
     ['a syntax error', 'export function proxy( {'],
+    [
+      'a redirect to a slash spelling of its own source',
+      proxyWith(`if (request.rariUrl.pathname === '/a')
+        return RariResponse.redirect(new URL('/a/', request.url))`),
+    ],
+    [
+      'a redirect that parses to a slash spelling of another source',
+      proxyWith(`${onPath}
+        if (request.rariUrl.pathname === '/c')
+          return RariResponse.redirect(new URL('https://example.test/x/../a/', request.url))`),
+    ],
+    [
+      'a rewrite with dot segments',
+      proxyWith(`if (request.rariUrl.pathname === '/a')
+        return RariResponse.rewrite(new URL('/v1/../docs', request.url))`),
+    ],
+    [
+      'a rewrite with characters URL parsing encodes',
+      proxyWith(`if (request.rariUrl.pathname === '/a')
+        return RariResponse.rewrite(new URL('/{docs}', request.url))`),
+    ],
+    [
+      'a destination that is not a URL',
+      proxyWith(`if (request.rariUrl.pathname === '/a')
+        return RariResponse.redirect(new URL('https://[', request.url))`),
+    ],
     ['a binding that reads itself', `export const value = value\n${proxyWith(onPath)}`],
     ['a read of a later binding', `const first = second\nconst second = 1\n${proxyWith(onPath)}`],
     ['a read of an unknown name', `export const value = missing\n${proxyWith(onPath)}`],
@@ -672,6 +698,44 @@ describe('analyzeProxySource', () => {
     expect(analysis.requiresRuntime).toBe(true)
     expect(analysis.rules).toEqual([])
     expect(analysis.matcher).toBeUndefined()
+  })
+
+  it.each([
+    [
+      'an array push',
+      `export const config = { matcher: [/* base */ '/a'] }\nconfig.matcher.push('/b')`,
+    ],
+    ['a reassignment', `export const config = { matcher: '/a' }\nconfig.matcher = '/b'`],
+    [
+      'a push on the shorthand binding',
+      `const matcher = ['/a']\nexport const config = { matcher }\nmatcher.push('/b')`,
+    ],
+    ['a call given the config', `export const config = { matcher: ['/a'] }\nextend(config)`],
+    [
+      'a second declarator',
+      `export const config = { matcher: ['/a'] }, added = config.matcher.push('/b')`,
+    ],
+  ])('omits a matcher that module code can change with %s', (_, configCode) => {
+    const analysis = analyzeProxySource(`${configCode}\n${proxyWith(onPath)}`)
+    expect(analysis.requiresRuntime).toBe(true)
+    expect(analysis.rules).toEqual([])
+    expect(analysis.matcher).toBeUndefined()
+  })
+
+  it('keeps the matcher of a config declared beside other bindings', () => {
+    const manifest = buildProxyManifest({
+      proxyFile: 'src/proxy.ts',
+      code: `
+        export const config = { matcher: '/admin' }, version = 1
+        export function proxy(request) {
+          if (!request.headers.get('authorization'))
+            return new Response('Forbidden', { status: 403 })
+        }
+      `,
+    })
+
+    expect(manifest.requiresRuntime).toBe(true)
+    expect(manifest.matcher).toBe('/admin')
   })
 
   it.each([

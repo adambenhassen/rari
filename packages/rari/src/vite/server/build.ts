@@ -323,6 +323,14 @@ export class ServerComponentBuilder {
     return this.projectRoot
   }
 
+  /** Whether this is the project's `src/proxy` file. */
+  isProxyEntry(filePath: string): boolean {
+    return (
+      path.dirname(filePath) === path.join(this.projectRoot, 'src') &&
+      PROXY_FILE_REGEX.test(path.basename(filePath))
+    )
+  }
+
   private async getEmitBuilder(): Promise<ViteBuilder> {
     if (this.viteBuilder != null) return this.viteBuilder
     this.viteBuilder = await getOrCreateViteEmitBuilder({
@@ -712,8 +720,10 @@ export class ServerComponentBuilder {
     const proxyEntries = [...this.serverComponents.entries()].filter(([filePath]) =>
       PROXY_FILE_REGEX.test(path.basename(filePath)),
     )
+    const proxyEntry =
+      proxyEntries.find(([filePath]) => this.isProxyEntry(filePath)) ?? proxyEntries.at(0)
 
-    if (proxyEntries.length === 0) {
+    if (proxyEntry == null) {
       try {
         await fs.promises.unlink(proxyManifestPath)
       } catch (error: unknown) {
@@ -723,7 +733,7 @@ export class ServerComponentBuilder {
       return
     }
 
-    const [filePath, component] = proxyEntries[0]
+    const [filePath, component] = proxyEntry
     const relativePath = toPosixPath(this.getProjectRelativePath(filePath))
     const componentId = this.getComponentId(relativePath)
     const bundlePath = toPosixPath(path.join(this.options.rscDir, `${componentId}.js`))
@@ -1463,6 +1473,9 @@ export function isEligibleServerComponent(
   if (moduleAnalysis.directives.hasUseClient) return false
 
   if (moduleAnalysis.directives.hasUseServer) return true
+
+  // A proxy may wrap or re-export its function, and skipping it would skip its blocks.
+  if (builder.isProxyEntry(filePath)) return isServerComponentFromAnalysis(filePath, moduleAnalysis)
 
   if (builder.isOnlyImportedByClientComponents(filePath)) return false
 
