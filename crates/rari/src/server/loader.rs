@@ -1,15 +1,16 @@
 #![expect(clippy::missing_errors_doc, clippy::too_many_lines)]
-use std::{future::Future, path::Path, pin::Pin, sync::Arc};
+use std::{future::Future, path::Path, pin::Pin};
 
 use cow_utils::CowUtils;
 use rari_error::RariError;
+use rustc_hash::FxHashSet;
 use serde_json::Value;
 use tokio::fs;
 
 use crate::{
     rendering::base::RscRenderer,
     rsc::extract_dependencies,
-    runtime::JsExecutionRuntime,
+    runtime::{JsExecutionRuntime, factory::JsRuntimeInterface},
     server::{
         config::Config,
         host::utils::component::{
@@ -22,6 +23,46 @@ use crate::{
 
 const DIST_DIR: &str = "dist";
 pub const SERVER_MANIFEST_PATH: &str = "dist/server/manifest.json";
+
+/// What a load of the built app put on its target, by name.
+pub(crate) type Loaded = FxHashSet<String>;
+
+/// Where the built app is loaded.
+#[derive(Clone, Copy)]
+pub(crate) enum LoadTarget<'a> {
+    /// Every healthy slot, at startup.
+    Pool(&'a JsExecutionRuntime),
+    /// One rebuilt slot, which takes no request yet.
+    Slot(&'a dyn JsRuntimeInterface),
+}
+
+impl LoadTarget<'_> {
+    async fn run_script(self, name: &str, code: &str) -> Result<(), RariError> {
+        match self {
+            Self::Pool(runtime) => runtime.broadcast_script(name, code).await,
+            Self::Slot(slot) => {
+                slot.execute_script(name.to_string(), code.to_string()).await.map(drop)
+            }
+        }
+    }
+
+    async fn add_module(self, specifier: &str, code: String) -> Result<(), RariError> {
+        match self {
+            Self::Pool(runtime) => runtime.add_module_to_loader(specifier, code).await,
+            Self::Slot(slot) => slot.add_module_to_loader(specifier, code).await,
+        }
+    }
+
+    async fn load_and_evaluate_module(self, specifier: &str) -> Result<(), RariError> {
+        match self {
+            Self::Pool(runtime) => runtime.load_and_evaluate_module(specifier).await,
+            Self::Slot(slot) => {
+                let module_id = slot.load_es_module(specifier).await?;
+                slot.evaluate_module(module_id).await.map(drop)
+            }
+        }
+    }
+}
 
 #[non_exhaustive]
 pub struct ComponentLoader;
@@ -37,11 +78,45 @@ impl ComponentLoader {
         Self::read_manifest(manifest_path).await.map(Some)
     }
 
-    pub async fn load_production_components(
-        renderer: &mut RscRenderer,
-        manifest: &Value,
+    /// Loads the built app. `manifest` is the server manifest, which only production loads from.
+    ///
+    /// A part that fails to load is logged and left out of the result.
+    pub(crate) async fn load_built_app(
+        target: LoadTarget<'_>,
+        manifest: Option<&Value>,
+    ) -> Result<Loaded, RariError> {
+        let mut loaded = Loaded::default();
+        if let Some(manifest) = manifest {
+            Self::load_production_components(target, manifest, &mut loaded).await?;
+        }
+        Self::load_ssr_client_components(target, &mut loaded).await?;
+        Self::load_client_reference_manifest(target, &mut loaded).await?;
+        Ok(loaded)
+    }
+
+    /// Loads the built app on a rebuilt slot, and fails unless it gets all that startup loaded.
+    pub(crate) async fn restore_built_app(
+        slot: &dyn JsRuntimeInterface,
+        startup: &Loaded,
     ) -> Result<(), RariError> {
-        Self::init_use_cache_build_id(renderer, manifest).await?;
+        // Read again rather than kept: a server that never rebuilds a slot holds no manifest.
+        let manifest = Self::load_server_manifest_file().await?;
+        let restored = Self::load_built_app(LoadTarget::Slot(slot), manifest.as_ref()).await?;
+
+        let mut missing: Vec<&str> = startup.difference(&restored).map(String::as_str).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        missing.sort_unstable();
+        Err(RariError::internal(format!("resync: not restored: {}", missing.join(", "))))
+    }
+
+    async fn load_production_components(
+        target: LoadTarget<'_>,
+        manifest: &Value,
+        loaded: &mut Loaded,
+    ) -> Result<(), RariError> {
+        Self::init_use_cache_build_id(target, manifest, loaded).await?;
         let components = Self::parse_manifest_components(manifest)?;
 
         let mut sorted_components: Vec<_> = components.iter().collect();
@@ -75,9 +150,7 @@ impl ComponentLoader {
                 .unwrap_or(false);
 
             if let Some(specifier) = module_specifier {
-                if let Err(e) =
-                    renderer.runtime.add_module_to_loader(specifier, component_code.clone()).await
-                {
+                if let Err(e) = target.add_module(specifier, component_code.clone()).await {
                     tracing::error!(
                         "Failed to add component {} to module loader: {}",
                         component_id,
@@ -86,7 +159,7 @@ impl ComponentLoader {
                     continue;
                 }
 
-                if let Err(e) = renderer.runtime.load_and_evaluate_module(component_id).await {
+                if let Err(e) = target.load_and_evaluate_module(component_id).await {
                     tracing::error!(
                         "Failed to load/evaluate component {} as ESM module: {}",
                         component_id,
@@ -146,15 +219,23 @@ impl ComponentLoader {
                                         }})()"#
                     );
 
-                    if let Err(e) = renderer
-                        .runtime
-                        .broadcast_script(
+                    match target
+                        .run_script(
                             &format!("register_action_{}.js", component_id.cow_replace('/', "_")),
                             &action_registration_script,
                         )
                         .await
                     {
-                        tracing::error!("Failed to register server action {}: {}", component_id, e);
+                        Ok(()) => {
+                            loaded.insert(format!("server action {component_id}"));
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                "Failed to register server action {}: {}",
+                                component_id,
+                                e
+                            );
+                        }
                     }
                 }
 
@@ -170,19 +251,23 @@ impl ComponentLoader {
                         }})()"
                     );
 
-                    if let Err(e) = renderer
-                        .runtime
-                        .broadcast_script(
+                    match target
+                        .run_script(
                             &format!("register_{}.js", component_id.cow_replace('/', "_")),
                             &registration_script,
                         )
                         .await
                     {
-                        tracing::error!(
-                            "Failed to register component {} to globalThis: {}",
-                            component_id,
-                            e
-                        );
+                        Ok(()) => {
+                            loaded.insert(format!("component {component_id}"));
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                "Failed to register component {} to globalThis: {}",
+                                component_id,
+                                e
+                            );
+                        }
                     }
                 }
             } else {
@@ -860,8 +945,9 @@ impl ComponentLoader {
             .map_err(|e| RariError::internal(format!("Failed to register component: {e}")))
     }
 
-    pub async fn load_ssr_client_components(
-        runtime: &Arc<JsExecutionRuntime>,
+    async fn load_ssr_client_components(
+        target: LoadTarget<'_>,
+        loaded: &mut Loaded,
     ) -> Result<(), RariError> {
         let manifest_path = Path::new(DIST_DIR).join("ssr").join("manifest.json");
         if !fs::try_exists(&manifest_path).await.unwrap_or(false) {
@@ -876,8 +962,8 @@ impl ComponentLoader {
                 globalThis['~rari'].ssrModules = {};
             }
         ";
-        runtime
-            .broadcast_script("init_ssr_modules", init_script)
+        target
+            .run_script("init_ssr_modules", init_script)
             .await
             .map_err(|e| RariError::internal(format!("Failed to initialize ssrModules: {e}")))?;
 
@@ -908,7 +994,7 @@ impl ComponentLoader {
             let canonical_path =
                 fs::canonicalize(&component_file).await.unwrap_or_else(|_| component_file.clone());
             let module_specifier = path_to_file_url(&canonical_path);
-            if let Err(e) = runtime.add_module_to_loader(&module_specifier, code).await {
+            if let Err(e) = target.add_module(&module_specifier, code).await {
                 tracing::error!("Failed to add SSR module {}: {}", module_path, e);
                 continue;
             }
@@ -956,22 +1042,26 @@ impl ComponentLoader {
                 exports_json = serde_json::to_string(&exports).unwrap_or_else(|_| "[]".to_string()),
             );
 
-            if let Err(e) = runtime
-                .broadcast_script(
+            match target
+                .run_script(
                     &format!("ssr_load_{}.js", module_path.cow_replace('/', "_")),
                     &register_script,
                 )
                 .await
             {
-                tracing::error!("Failed to load SSR module {}: {}", module_path, e);
+                Ok(()) => {
+                    loaded.insert(format!("SSR module {module_path}"));
+                }
+                Err(e) => tracing::error!("Failed to load SSR module {}: {}", module_path, e),
             }
         }
 
         Ok(())
     }
 
-    pub async fn load_client_reference_manifest(
-        runtime: &Arc<JsExecutionRuntime>,
+    async fn load_client_reference_manifest(
+        target: LoadTarget<'_>,
+        loaded: &mut Loaded,
     ) -> Result<(), RariError> {
         let manifest_path =
             Path::new(DIST_DIR).join("server").join("client-reference-manifest.json");
@@ -992,16 +1082,18 @@ impl ComponentLoader {
             }})()"
         );
 
-        runtime.broadcast_script("init_client_reference_manifest", &init_script).await.map_err(
-            |e| RariError::internal(format!("Failed to initialize client reference manifest: {e}")),
-        )?;
+        target.run_script("init_client_reference_manifest", &init_script).await.map_err(|e| {
+            RariError::internal(format!("Failed to initialize client reference manifest: {e}"))
+        })?;
+        loaded.insert("client reference manifest".to_string());
 
         Ok(())
     }
 
     async fn init_use_cache_build_id(
-        renderer: &RscRenderer,
+        target: LoadTarget<'_>,
         manifest: &Value,
+        loaded: &mut Loaded,
     ) -> Result<(), RariError> {
         let build_id = manifest
             .get("useCacheBuildId")
@@ -1024,9 +1116,10 @@ impl ComponentLoader {
             }})()"
         );
 
-        renderer.runtime.broadcast_script("init_use_cache_build_id", &init_script).await.map_err(
-            |e| RariError::internal(format!("Failed to initialize use cache build id: {e}")),
-        )?;
+        target.run_script("init_use_cache_build_id", &init_script).await.map_err(|e| {
+            RariError::internal(format!("Failed to initialize use cache build id: {e}"))
+        })?;
+        loaded.insert("use-cache build id".to_string());
 
         Ok(())
     }

@@ -10,7 +10,7 @@ import { getBinaryPath } from '../../packages/rari/src/cli/platform'
 import { close, listen } from './shared/test-server'
 
 // Long enough to prepare a rebuilt slot on a debug build.
-const POOL_TIMEOUT_MS = 5000
+const POOL_TIMEOUT_MS = 8000
 // Outlasts the pool timeout and the 1 s heal probe that follows it.
 const HOLD_MS = POOL_TIMEOUT_MS + 3000
 
@@ -107,6 +107,92 @@ async function getOld(request: APIRequestContext, origin: string, holdMs = 0) {
 
 const REDIRECT = { status: 307, location: expect.stringMatching(/\/new$/) }
 
+type Server = Awaited<ReturnType<typeof startServer>>
+
+async function bundleOf(server: Server, idPrefix: string) {
+  const components = await componentsOf(server)
+  const path = components.find(([id]) => id.startsWith(idPrefix))?.[1].bundlePath ?? ''
+  expect(path, idPrefix).not.toBe('')
+  return path
+}
+
+let renders = 0
+
+/** A page with a client component, on a URL of its own so that no cache answers. */
+async function getAbout(request: APIRequestContext, server: Server) {
+  renders += 1
+  const run = `uncached-${String(renders).padStart(4, '0')}`
+  const response = await request.get(`${server.origin}/about?run=${run}`)
+  expect(response.headers()['x-cache'], server.logs()).not.toBe('HIT')
+  return { status: response.status(), body: (await response.text()).replaceAll(run, '') }
+}
+
+async function readManifest<T>(server: Server, path: string) {
+  return JSON.parse(await readFile(join(server.app, 'dist', path), 'utf8')) as T
+}
+
+async function componentsOf(server: Server) {
+  const manifest = await readManifest<{
+    components: Record<string, { bundlePath: string }>
+  }>(server, 'server/manifest.json')
+  return Object.entries(manifest.components)
+}
+
+async function runServerAction(request: APIRequestContext, server: Server) {
+  const components = await componentsOf(server)
+  const actions = components.find(([id]) => id.startsWith('components/todo/actions'))?.[0] ?? ''
+  expect(actions).not.toBe('')
+  const response = await request.post(`${server.origin}/actions`, {
+    headers: {
+      'Content-Type': 'text/plain;charset=UTF-8',
+      'rsc-action-id': `${actions}#resetTodos`,
+      'Origin': server.origin,
+    },
+    data: '[]',
+  })
+  return { status: response.status(), body: await response.text() }
+}
+
+const RESET = { status: 200, body: expect.stringContaining('Test Server Actions') }
+
+/** Removes a file the slot is loaded from, forces a rebuild, then puts it back for a later heal. */
+async function completesAfter(
+  request: APIRequestContext,
+  missing: string,
+  pathOf: (server: Server) => Promise<string>,
+) {
+  const server = await startServer()
+  const context = () => `${missing}\n${server.logs()}`
+  try {
+    // The warmup runtime loads from the same files, so they stay until it is done.
+    await expect.poll(server.logs, { timeout: 60_000 }).toContain('Cache warmup: Completed')
+    const before = await getAbout(request, server)
+    const file = join(server.app, 'dist', await pathOf(server))
+    const source = await readFile(file, 'utf8')
+    await rm(file)
+
+    await getOld(request, server.origin, HOLD_MS)
+    await getOld(request, server.origin)
+    const health = await request.get(`${server.origin}/_rari/health/runtime`)
+
+    expect(health.status(), context()).toBe(503)
+    expect(server.logs(), context()).toMatch(new RegExp(`resync: not restored: .*${missing}`))
+
+    await writeFile(file, source)
+    // The next heal attempt comes after the quarantine.
+    await expect
+      .poll(
+        async () => (await request.get(`${server.origin}/_rari/health/runtime`)).status(),
+        { message: missing, timeout: 60_000, intervals: [2000] },
+      )
+      .toBe(200)
+    expect(await getAbout(request, server), context()).toEqual(before)
+    expect(await runServerAction(request, server), context()).toMatchObject(RESET)
+  } finally {
+    await server.stop()
+  }
+}
+
 /** Breaks the proxy bundle, forces a rebuild, then puts the bundle back for a later heal. */
 async function recoversFrom(
   request: APIRequestContext,
@@ -184,6 +270,46 @@ test.describe('Runtime slot rebuild', () => {
           writeFile(bundle, 'await new Promise(resolve => setTimeout(resolve, 60_000))'),
         { RARI_PROMISE_RESOLUTION_TIMEOUT_MS: '2000' },
       ),
+    ])
+  })
+
+  test('renders pages and runs server actions on a rebuilt slot', async ({ request }) => {
+    test.setTimeout(90_000)
+    const server = await startServer()
+    try {
+      const before = await getAbout(request, server)
+      expect(before.status, server.logs()).toBe(200)
+      expect(before.body).toContain('This is the about page')
+      expect(await runServerAction(request, server)).toMatchObject(RESET)
+
+      await getOld(request, server.origin, HOLD_MS)
+      const after = await getAbout(request, server)
+
+      expect(server.logs()).toContain('Rebuilt JS runtime pool slot')
+      expect(after, server.logs()).toEqual(before)
+      expect(await runServerAction(request, server), server.logs()).toMatchObject(RESET)
+      expect(server.logs()).not.toContain('Page component app/')
+      expect(server.logs()).not.toContain('Post-rebuild resync')
+    } finally {
+      await server.stop()
+    }
+  })
+
+  test('keeps a slot out of service until it has all of the app back', async ({ request }) => {
+    test.setTimeout(150_000)
+    // Side by side for the same reason as the proxy cases above.
+    await Promise.all([
+      completesAfter(request, 'component app/about/page', async server =>
+        bundleOf(server, 'app/about/page'),
+      ),
+      completesAfter(request, 'server action components/todo/actions', async server =>
+        bundleOf(server, 'components/todo/actions'),
+      ),
+      // Gone as a whole, so nothing in it fails to load: only startup knows it was there.
+      completesAfter(request, 'client reference manifest', async () =>
+        Promise.resolve('server/client-reference-manifest.json'),
+      ),
+      completesAfter(request, 'SSR module ', async () => Promise.resolve('ssr/manifest.json')),
     ])
   })
 

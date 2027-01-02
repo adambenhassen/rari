@@ -42,7 +42,7 @@ use crate::{
             CACHE_LAYER_OG, CACHE_LAYER_RESPONSE, Config,
         },
         image::{ImageCache, ImageConfig, ImageOptimizer, ImageState, handle_image_request},
-        loader::ComponentLoader,
+        loader::{ComponentLoader, LoadTarget, Loaded},
         middleware::{
             proxy::{self, ProxyLayer},
             request::{cors_middleware, security_headers_middleware},
@@ -124,7 +124,7 @@ impl Server {
         } else {
             None
         };
-        let (js_runtime, renderer) = Self::initialize_renderer(
+        let (js_runtime, renderer, loaded) = Self::initialize_renderer(
             &config,
             server_manifest.as_ref(),
             config.server.js_pool_size,
@@ -163,10 +163,15 @@ impl Server {
 
         {
             let renderer_for_hook = Arc::clone(&renderer_arc);
+            let startup_load = config.is_production().then(|| Arc::new(loaded));
             js_runtime.set_post_rebuild_hook(Arc::new(move |_idx, slot_runtime| {
                 let renderer_for_hook = Arc::clone(&renderer_for_hook);
+                let startup_load = startup_load.clone();
                 Box::pin(async move {
                     renderer_for_hook.lock().await.resync_slot(Arc::clone(&slot_runtime)).await?;
+                    if let Some(loaded) = startup_load {
+                        ComponentLoader::restore_built_app(slot_runtime.as_ref(), &loaded).await?;
+                    }
                     proxy::initialize_proxy_on_slot(slot_runtime.as_ref()).await
                 })
             }));
@@ -257,22 +262,23 @@ impl Server {
             let mut warmup_state = state.clone();
             tokio::spawn(async move {
                 // Slow warmup renders must not occupy a request runtime slot.
-                let (warmup_runtime, warmup_renderer) = match Self::initialize_production_renderer(
-                    &warmup_state.config,
-                    server_manifest.as_ref(),
-                    1,
-                )
-                .await
-                {
-                    Ok(renderer) => renderer,
-                    Err(error) => {
-                        tracing::error!(
-                            "[rari] Cache warmup: Failed to initialize runtime: {error}"
-                        );
-                        warmup_state.warmup_generations.finish();
-                        return;
-                    }
-                };
+                let (warmup_runtime, warmup_renderer, _) =
+                    match Self::initialize_production_renderer(
+                        &warmup_state.config,
+                        server_manifest.as_ref(),
+                        1,
+                    )
+                    .await
+                    {
+                        Ok(renderer) => renderer,
+                        Err(error) => {
+                            tracing::error!(
+                                "[rari] Cache warmup: Failed to initialize runtime: {error}"
+                            );
+                            warmup_state.warmup_generations.finish();
+                            return;
+                        }
+                    };
                 warmup_state.ssr_renderer = Arc::new(RscHtmlRenderer::with_public_dir(
                     Arc::clone(&warmup_runtime),
                     warmup_state.config.public_dir().clone(),
@@ -320,7 +326,7 @@ impl Server {
         config: &Config,
         server_manifest: Option<&serde_json::Value>,
         pool_size: usize,
-    ) -> Result<(Arc<JsExecutionRuntime>, RscRenderer), RariError> {
+    ) -> Result<(Arc<JsExecutionRuntime>, RscRenderer, Loaded), RariError> {
         if config.is_production() {
             return Self::initialize_production_renderer(config, server_manifest, pool_size).await;
         }
@@ -328,21 +334,18 @@ impl Server {
         let (js_runtime, mut renderer) = Self::initialize_renderer_base(config, pool_size).await?;
         ComponentLoader::load_server_actions_from_source(&mut renderer).await?;
         ComponentLoader::load_app_router_components(&mut renderer).await?;
-        Self::finish_renderer_setup(&js_runtime, &renderer).await?;
-        Ok((js_runtime, renderer))
+        let loaded = Self::finish_renderer_setup(&js_runtime, None).await?;
+        Ok((js_runtime, renderer, loaded))
     }
 
     async fn initialize_production_renderer(
         config: &Config,
         server_manifest: Option<&serde_json::Value>,
         pool_size: usize,
-    ) -> Result<(Arc<JsExecutionRuntime>, RscRenderer), RariError> {
-        let (js_runtime, mut renderer) = Self::initialize_renderer_base(config, pool_size).await?;
-        if let Some(manifest) = server_manifest {
-            ComponentLoader::load_production_components(&mut renderer, manifest).await?;
-        }
-        Self::finish_renderer_setup(&js_runtime, &renderer).await?;
-        Ok((js_runtime, renderer))
+    ) -> Result<(Arc<JsExecutionRuntime>, RscRenderer, Loaded), RariError> {
+        let (js_runtime, renderer) = Self::initialize_renderer_base(config, pool_size).await?;
+        let loaded = Self::finish_renderer_setup(&js_runtime, server_manifest).await?;
+        Ok((js_runtime, renderer, loaded))
     }
 
     async fn initialize_renderer_base(
@@ -369,12 +372,12 @@ impl Server {
 
     async fn finish_renderer_setup(
         js_runtime: &JsExecutionRuntime,
-        renderer: &RscRenderer,
-    ) -> Result<(), RariError> {
-        ComponentLoader::load_ssr_client_components(&renderer.runtime).await?;
-        ComponentLoader::load_client_reference_manifest(&renderer.runtime).await?;
+        server_manifest: Option<&serde_json::Value>,
+    ) -> Result<Loaded, RariError> {
+        let loaded =
+            ComponentLoader::load_built_app(LoadTarget::Pool(js_runtime), server_manifest).await?;
         js_runtime.set_setup_mode(false);
-        Ok(())
+        Ok(loaded)
     }
 
     fn log_cache_layer_budgets(config: &Config) {
