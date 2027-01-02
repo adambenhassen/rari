@@ -1642,7 +1642,9 @@ export function createServerBuildPlugin(options: ServerBuildOptions = {}): Plugi
       if (!builder) return
 
       const srcDir = path.join(projectRoot, 'src')
-      if (fs.existsSync(srcDir)) scanDirectory(srcDir, builder, Object.values(resolvedAliases))
+      // A configured proxy can sit outside `src`, which the project then may not have.
+      if (fs.existsSync(srcDir) || builder.findProxyEntry() != null)
+        scanDirectory(srcDir, builder, Object.values(resolvedAliases))
     },
 
     async buildApp(viteBuilder) {

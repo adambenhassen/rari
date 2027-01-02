@@ -726,6 +726,7 @@ describe('analyzeProxySource', () => {
     ['an object pattern', `export const { version } = metadata`],
     ['an array pattern', `export const [first, second = 1] = values`],
     ['a renaming pattern', `export const { config: version, ...others } = metadata`],
+    ['a type-only star', `export type * from './types'`],
   ])('keeps the matcher beside an exported %s that does not bind config', (_, statement) => {
     const analysis = analyzeProxySource(`
       export const config = { matcher: '/admin' }
@@ -772,6 +773,10 @@ describe('analyzeProxySource', () => {
       'a comment in its shorthand binding',
       `const matcher = [/* paths */ '/a']\nexport const config = { matcher }`,
     ],
+    [
+      'its shorthand binding declared second',
+      `const version = 1, matcher = '/a'\nexport const config = { matcher }`,
+    ],
   ])('keeps running a proxy whose matcher has %s', (_, configCode) => {
     const analysis = analyzeProxySource(`${configCode}\n${rewriteOnPath}`)
     expect(analysis.requiresRuntime).toBe(true)
@@ -784,6 +789,10 @@ describe('analyzeProxySource', () => {
     ['a quoted key', `export const config = { 'matcher': "/a" }`],
     ['a multiline array', `export const config = {\n matcher: [\n '/a',\n \`/c\`,\n ],\n }`],
     ['a shorthand binding', `const matcher = ['/a']\nexport const config = { matcher }`],
+    [
+      'a first declarator',
+      `export const matcher = '/a', version = 1\nexport const config = { matcher }`,
+    ],
   ])('keeps static rules beside a matcher written as %s', (_, configCode) => {
     const analysis = analyzeProxySource(`${configCode}\n${rewriteOnPath}`)
     expect(analysis.requiresRuntime).toBe(false)

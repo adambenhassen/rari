@@ -38,7 +38,8 @@ const PLAIN_ITEM = /'[^'"`\]{]+'|"[^'"`\]{]+"|`[^'"`\]{]+`/.source
 const PLAIN_ARRAY = String.raw`\[\s*(?:${PLAIN_ITEM})(?:\s*,\s*(?:${PLAIN_ITEM}))*(?:\s*,)?\s*\]`
 const PLAIN_VALUE = `(?:${PLAIN_STRING}|${PLAIN_ARRAY})`
 const PLAIN_PROPERTY_REGEX = new RegExp(`^(['"]?)matcher\\1\\s*:\\s*${PLAIN_VALUE}$`)
-const PLAIN_BINDING_REGEX = new RegExp(`^matcher\\s*=\\s*${PLAIN_VALUE}$`)
+// A shorthand binding is plain only as the first of a `const` declaration.
+const PLAIN_BINDING_REGEX = new RegExp(`(?<![^\\s;{}])const matcher\\s*=\\s*${PLAIN_VALUE}$`)
 
 // A rule matches its source with slashes collapsed and trimmed, so only this form is exact.
 const CANONICAL_SOURCE_REGEX = /^(?:\/|(?:\/[^/]+)+)$/
@@ -138,7 +139,8 @@ function bindsName(pattern: ESTree.Node, name: string): boolean {
 }
 
 function exportsName(statement: ESTree.Statement | ESTree.Directive, name: string): boolean {
-  if (statement.type === 'ExportAllDeclaration') return statement.exported == null
+  if (statement.type === 'ExportAllDeclaration')
+    return statement.exported == null && statement.exportKind !== 'type'
   if (statement.type !== 'ExportNamedDeclaration' || statement.exportKind === 'type') return false
 
   const { declaration, specifiers } = statement
@@ -337,9 +339,10 @@ function readConfigMatcher(program: ESTree.Program, code: string): MatcherRead {
     return { readable: false }
   if (matcher == null) return { readable: false }
 
-  const written = binding ?? property
-  const plain = binding == null ? PLAIN_PROPERTY_REGEX : PLAIN_BINDING_REGEX
-  const runtimeOnly = !plain.test(code.slice(written.start, written.end))
+  const runtimeOnly =
+    binding == null
+      ? !PLAIN_PROPERTY_REGEX.test(code.slice(property.start, property.end))
+      : !PLAIN_BINDING_REGEX.test(code.slice(0, binding.end))
   return { readable: true, matcher, runtimeOnly }
 }
 

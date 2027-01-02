@@ -102,9 +102,9 @@ describe('proxy manifest from a server build', () => {
     })
   })
 
-  it('passes the proxy options of rari() to the server build', async () => {
-    write('src/auth/proxy.ts', blockByHeader)
-    const plugin = rari({ proxy: { srcDir: 'src/auth' } }).find(
+  it.each(['src/auth', 'middleware'])('builds the proxy in %s through rari()', async srcDir => {
+    write(`${srcDir}/proxy.ts`, blockByHeader)
+    const plugin = rari({ proxy: { srcDir } }).find(
       entry => (entry as Plugin).name === 'rari-server-build',
     )
     const hooks = castMock<{
@@ -120,7 +120,10 @@ describe('proxy manifest from a server build', () => {
       environments: { client: environment, rsc: environment, ssr: environment },
     })
 
-    expect(readManifest()).toMatchObject({ proxyFile: 'src/auth/proxy.ts', requiresRuntime: true })
+    expect(readManifest()).toMatchObject({
+      proxyFile: `${srcDir}/proxy.ts`,
+      requiresRuntime: true,
+    })
   })
 
   it.each([
