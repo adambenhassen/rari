@@ -1,6 +1,9 @@
+import type { ServerBuildOptions } from '@rari/vite/server/build'
+import type { Plugin } from 'vite-plus'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { rari } from '@rari/vite'
 import { scanDirectory, ServerComponentBuilder } from '@rari/vite/server/build'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 import { castMock } from '../../helpers/mock-cast'
@@ -25,6 +28,15 @@ vi.mock('@rari/vite/server/rsc-vite-build', () => ({
     await Promise.resolve()
     return {}
   }),
+  buildSsrEntriesWithViteEnvironment: vi.fn(
+    async (options: { readonly entries: ReadonlyArray<{ readonly entryName: string }> }) => {
+      await Promise.resolve()
+      return {
+        outputs: new Map(options.entries.map(entry => [entry.entryName, { code: '' }])),
+        extraFiles: [],
+      }
+    },
+  ),
   clearViteEmitBuilder: vi.fn(),
 }))
 
@@ -45,17 +57,71 @@ describe('proxy manifest from a server build', () => {
     fs.writeFileSync(path.join(root, file), code)
   }
 
-  async function build() {
-    const builder = new ServerComponentBuilder(root)
+  async function build(options?: ServerBuildOptions) {
+    const builder = new ServerComponentBuilder(root, options)
     builder.setViteBuilder(castMock({}))
     scanDirectory(path.join(root, 'src'), builder)
     await builder.buildServerComponents()
   }
 
-  async function buildManifest(): Promise<unknown> {
-    await build()
+  function readManifest(): unknown {
     return JSON.parse(fs.readFileSync(path.join(root, manifestFile), 'utf-8'))
   }
+
+  async function buildManifest(options?: ServerBuildOptions): Promise<unknown> {
+    await build(options)
+    return readManifest()
+  }
+
+  const blockByHeader = `export function proxy(request) {
+    if (!request.headers.get('authorization')) return new Response(null, { status: 403 })
+  }`
+
+  it.each([
+    ['src/auth/proxy.ts', { srcDir: 'src/auth' }],
+    ['middleware/proxy.ts', { srcDir: 'middleware' }],
+    ['src/guard.ts', { proxyFileName: 'guard' }],
+    ['src/proxy.mts', {}],
+  ])('builds the configured entry %s', async (file, proxy) => {
+    write('src/app/page.tsx', `export default function Page() { return null }`)
+    write(file, blockByHeader)
+
+    const manifest = await buildManifest({ proxy })
+
+    expect(manifest).toMatchObject({ proxyFile: file, requiresRuntime: true })
+    const { bundlePath } = castMock<{ readonly bundlePath: string }>(manifest)
+    expect(fs.existsSync(path.join(root, 'dist', bundlePath))).toBe(true)
+  })
+
+  it('ignores src/proxy when another directory is configured', async () => {
+    write('src/proxy.ts', `export function proxy() {}`)
+    write('src/auth/proxy.ts', blockByHeader)
+
+    expect(await buildManifest({ proxy: { srcDir: 'src/auth' } })).toMatchObject({
+      proxyFile: 'src/auth/proxy.ts',
+    })
+  })
+
+  it('passes the proxy options of rari() to the server build', async () => {
+    write('src/auth/proxy.ts', blockByHeader)
+    const plugin = rari({ proxy: { srcDir: 'src/auth' } }).find(
+      entry => (entry as Plugin).name === 'rari-server-build',
+    )
+    const hooks = castMock<{
+      configResolved: (config: unknown) => void
+      buildStart: () => void
+      buildApp: (viteBuilder: unknown) => Promise<void>
+    }>(plugin)
+    const environment = { isBuilt: true, init: async () => {} }
+
+    hooks.configResolved({ root, mode: 'production', build: { outDir: 'dist' }, resolve: {} })
+    hooks.buildStart()
+    await hooks.buildApp({
+      environments: { client: environment, rsc: environment, ssr: environment },
+    })
+
+    expect(readManifest()).toMatchObject({ proxyFile: 'src/auth/proxy.ts', requiresRuntime: true })
+  })
 
   it.each([
     ['wrapped', `export const proxy = withAuth(() => new Response(null, { status: 403 }))`],

@@ -10,11 +10,13 @@ import type {
   ServerConfig,
   ServerCSPConfig,
 } from './config'
+import type { ProxyPluginOptions } from '@/proxy/build/vite-plugin'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { buildProxyManifest } from '@/proxy/build/analyze'
+import { findProxyEntry } from '@/proxy/build/vite-plugin'
 import { copyAppIconsToOutDir, parseAppIconsFromManifest } from '@/router/metadata/app-icons'
 import {
   EXPORTED_CONST_FUNCTION_REGEX,
@@ -63,7 +65,6 @@ import {
   rscBundlePathForComponent,
 } from './rsc-vite-build'
 
-const PROXY_FILE_REGEX = /^proxy\.(?:tsx?|jsx?|mts|mjs)$/
 const PROXY_MANIFEST_FILE = 'proxy.json'
 const SPECIAL_FILE_REGEX = /^(?:robots|sitemap|feed)\.(?:tsx?|jsx?)$/
 const APP_ICON_FILE_REGEX = /^(?:favicon|icon\d*|apple-icon\d*)\.(?:ico|png|jpe?g|svg)$/i
@@ -198,6 +199,7 @@ export interface ServerBuildOptions {
     readonly useCacheRemote?: ServerCacheLayerConfig
   }
   readonly mdx?: MdxPluginOptions
+  readonly proxy?: ProxyPluginOptions | false
 }
 
 export interface ComponentRebuildResult {
@@ -222,6 +224,7 @@ type ResolvedServerBuildOptions = Required<
     | 'experimental'
     | 'moduleAnalysisCache'
     | 'mdx'
+    | 'proxy'
   >
 > & {
   serverConfigPath: string
@@ -236,6 +239,7 @@ type ResolvedServerBuildOptions = Required<
   experimental?: ServerBuildOptions['experimental']
   moduleAnalysisCache?: ModuleAnalysisCache
   mdx?: ServerBuildOptions['mdx']
+  proxy?: ServerBuildOptions['proxy']
 }
 
 export function isServerComponentFromAnalysis(filePath: string, analysis: ModuleAnalysis): boolean {
@@ -323,12 +327,15 @@ export class ServerComponentBuilder {
     return this.projectRoot
   }
 
-  /** Whether this is the project's `src/proxy` file. */
+  /** The configured proxy file, if the project has one. */
+  findProxyEntry(): string | null {
+    // `proxy: false` only turns the dev plugin off; the build still compiles `src/proxy`.
+    const { proxy } = this.options
+    return findProxyEntry(this.projectRoot, proxy === false ? {} : (proxy ?? {}))
+  }
+
   isProxyEntry(filePath: string): boolean {
-    return (
-      path.dirname(filePath) === path.join(this.projectRoot, 'src') &&
-      PROXY_FILE_REGEX.test(path.basename(filePath))
-    )
+    return path.resolve(filePath) === this.findProxyEntry()
   }
 
   private async getEmitBuilder(): Promise<ViteBuilder> {
@@ -535,6 +542,7 @@ export class ServerComponentBuilder {
       htmlLimitedBots: options.htmlLimitedBots,
       experimental: options.experimental,
       mdx: options.mdx,
+      proxy: options.proxy,
     }
   }
 
@@ -1424,10 +1432,11 @@ interface ScannedFile {
 function collectScannedFiles(
   builder: ServerComponentBuilder,
   dirs: readonly string[],
+  entries: readonly string[] = [],
 ): ScannedFile[] {
   const files: ScannedFile[] = []
 
-  for (const fullPath of collectSourceFilePaths(dirs)) {
+  for (const fullPath of new Set([...collectSourceFilePaths(dirs), ...entries])) {
     try {
       const cacheKey = resolveModuleCachePath(fullPath)
       const code = fs.readFileSync(fullPath, 'utf-8')
@@ -1490,7 +1499,9 @@ export function scanDirectory(
 ): DirectoryScanResult {
   const dirs = normalizeScanDirs(dir, additionalDirs)
 
-  const files = collectScannedFiles(builder, dirs)
+  // The proxy may sit outside the scanned directories, or have an extension they skip.
+  const proxyEntry = builder.findProxyEntry()
+  const files = collectScannedFiles(builder, dirs, proxyEntry == null ? [] : [proxyEntry])
   builder.clearClientComponentFiles()
   builder.populateImportGraphFromFiles(files)
 

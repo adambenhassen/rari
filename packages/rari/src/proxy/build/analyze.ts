@@ -19,7 +19,9 @@ type Matcher = string | string[]
 
 type FunctionNode = ESTree.Function | ESTree.ArrowFunctionExpression
 
-type MatcherRead = { readonly readable: true; readonly matcher?: Matcher } | { readable: false }
+type MatcherRead =
+  | { readonly readable: true; readonly matcher?: Matcher; readonly runtimeOnly?: boolean }
+  | { readonly readable: false }
 
 /** Names the generated rules rely on, which the module must not redefine. */
 const RESERVED_NAMES = new Set(['RariResponse', 'URL', 'undefined'])
@@ -29,6 +31,14 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
 const TRAILING_SLASH_PATTERNS = new Set(['\\/$', '\\/+$'])
 // Others, such as sticky, can leave the trailing slash in place.
 const TRAILING_SLASH_FLAGS = new Set(['', 'g'])
+
+// Matchers written in any other way have always run their proxy at runtime, and it stays there.
+const PLAIN_STRING = /'[^'"`]+'|"[^'"`]+"|`[^'"`]+`/.source
+const PLAIN_ITEM = /'[^'"`\]{]+'|"[^'"`\]{]+"|`[^'"`\]{]+`/.source
+const PLAIN_ARRAY = String.raw`\[\s*(?:${PLAIN_ITEM})(?:\s*,\s*(?:${PLAIN_ITEM}))*(?:\s*,)?\s*\]`
+const PLAIN_VALUE = `(?:${PLAIN_STRING}|${PLAIN_ARRAY})`
+const PLAIN_PROPERTY_REGEX = new RegExp(`^(['"]?)matcher\\1\\s*:\\s*${PLAIN_VALUE}$`)
+const PLAIN_BINDING_REGEX = new RegExp(`^matcher\\s*=\\s*${PLAIN_VALUE}$`)
 
 // A rule matches its source with slashes collapsed and trimmed, so only this form is exact.
 const CANONICAL_SOURCE_REGEX = /^(?:\/|(?:\/[^/]+)+)$/
@@ -115,6 +125,18 @@ function propertyKey(property: ESTree.ObjectPropertyKind): string | null {
   return property.key.type === 'Literal' ? String(property.key.value) : null
 }
 
+function bindsName(pattern: ESTree.Node, name: string): boolean {
+  if (pattern.type === 'Identifier') return pattern.name === name
+  if (pattern.type === 'AssignmentPattern') return bindsName(pattern.left, name)
+  if (pattern.type === 'RestElement') return bindsName(pattern.argument, name)
+  if (pattern.type === 'ArrayPattern')
+    return pattern.elements.some(element => element != null && bindsName(element, name))
+  if (pattern.type !== 'ObjectPattern') return false
+  return pattern.properties.some(property =>
+    bindsName(property.type === 'RestElement' ? property : property.value, name),
+  )
+}
+
 function exportsName(statement: ESTree.Statement | ESTree.Directive, name: string): boolean {
   if (statement.type === 'ExportAllDeclaration') return statement.exported == null
   if (statement.type !== 'ExportNamedDeclaration' || statement.exportKind === 'type') return false
@@ -130,19 +152,18 @@ function exportsName(statement: ESTree.Statement | ESTree.Directive, name: strin
     )
   }
   if (declaration.type === 'VariableDeclaration') {
-    // A destructuring pattern may bind any name.
-    return declaration.declarations.some(({ id }) => id.type !== 'Identifier' || id.name === name)
+    return declaration.declarations.some(({ id }) => bindsName(id, name))
   }
   return (
     'id' in declaration && declaration.id?.type === 'Identifier' && declaration.id.name === name
   )
 }
 
-/** The initializer of a module-level `const name = ...` without a type annotation. */
-function constInitializer(
+/** The declarator of a module-level `const name = ...` without a type annotation. */
+function constDeclarator(
   statement: ESTree.Statement | ESTree.Directive,
   name: string,
-): ESTree.Expression | null {
+): ESTree.VariableDeclarator | null {
   const declaration =
     statement.type === 'ExportNamedDeclaration' ? statement.declaration : statement
   if (declaration?.type !== 'VariableDeclaration' || declaration.kind !== 'const') return null
@@ -150,7 +171,7 @@ function constInitializer(
   const declarator = declaration.declarations.find(
     ({ id }) => id.type === 'Identifier' && id.name === name && id.typeAnnotation == null,
   )
-  return declarator?.init == null ? null : unwrapType(declarator.init)
+  return declarator?.init == null ? null : declarator
 }
 
 function readMatcherValue(node: ESTree.Expression): Matcher | null {
@@ -186,18 +207,6 @@ function findMatcherProperty(
     matcher = property
   }
   return matcher
-}
-
-function bindsName(pattern: ESTree.Node, name: string): boolean {
-  if (pattern.type === 'Identifier') return pattern.name === name
-  if (pattern.type === 'AssignmentPattern') return bindsName(pattern.left, name)
-  if (pattern.type === 'RestElement') return bindsName(pattern.argument, name)
-  if (pattern.type === 'ArrayPattern')
-    return pattern.elements.some(element => element != null && bindsName(element, name))
-  if (pattern.type !== 'ObjectPattern') return false
-  return pattern.properties.some(property =>
-    bindsName(property.type === 'RestElement' ? property : property.value, name),
-  )
 }
 
 /** Whether a statement of the block declares its own `name`. */
@@ -237,10 +246,9 @@ function isReferencedElsewhere(program: ESTree.Program, name: string, expected: 
   const exitFunction = () => {
     functionBodies.pop()
   }
-  const enterLoop = (node: ESTree.ForInStatement | ESTree.ForOfStatement) => {
-    const { left } = node
-    if (left.type !== 'VariableDeclaration' || left.kind === 'var') return
-    if (left.declarations.some(({ id }) => bindsName(id, name))) exclude(node)
+  const enterLoop = (head: ESTree.Node | null, loop: ESTree.Span) => {
+    if (head?.type !== 'VariableDeclaration' || head.kind === 'var') return
+    if (head.declarations.some(({ id }) => bindsName(id, name))) exclude(loop)
   }
   const skipKey = (node: { computed: boolean; key: ESTree.Span }) => {
     if (!node.computed) propertyNames.add(node.key.start)
@@ -277,8 +285,15 @@ function isReferencedElsewhere(program: ESTree.Program, name: string, expected: 
     'CatchClause': node => {
       if (node.param != null && bindsName(node.param, name)) exclude(node)
     },
-    'ForInStatement': enterLoop,
-    'ForOfStatement': enterLoop,
+    'ForStatement': node => {
+      enterLoop(node.init, node)
+    },
+    'ForInStatement': node => {
+      enterLoop(node.left, node)
+    },
+    'ForOfStatement': node => {
+      enterLoop(node.left, node)
+    },
     'TSTypeAnnotation': exclude,
     'TSTypeAliasDeclaration': exclude,
     'TSInterfaceDeclaration': exclude,
@@ -293,7 +308,7 @@ function isReferencedElsewhere(program: ESTree.Program, name: string, expected: 
   return references.length > expected
 }
 
-function readConfigMatcher(program: ESTree.Program): MatcherRead {
+function readConfigMatcher(program: ESTree.Program, code: string): MatcherRead {
   const exports = program.body.filter(statement => exportsName(statement, 'config'))
   if (exports.length === 0) return { readable: true }
 
@@ -301,7 +316,8 @@ function readConfigMatcher(program: ESTree.Program): MatcherRead {
   const declaration =
     statement.type === 'ExportNamedDeclaration' ? statement.declaration : undefined
   if (exports.length > 1 || declaration?.type !== 'VariableDeclaration') return { readable: false }
-  const config = constInitializer(statement, 'config')
+  const init = constDeclarator(statement, 'config')?.init
+  const config = init == null ? null : unwrapType(init)
   if (config?.type !== 'ObjectExpression') return { readable: false }
 
   const property = findMatcherProperty(config)
@@ -311,14 +327,20 @@ function readConfigMatcher(program: ESTree.Program): MatcherRead {
   // Code that names the config can change its matcher.
   if (isReferencedElsewhere(program, 'config', 1)) return { readable: false }
 
-  const value = property.shorthand
-    ? program.body.map(entry => constInitializer(entry, 'matcher')).find(init => init != null)
-    : property.value
-  const matcher = value == null ? null : readMatcherValue(value)
+  const binding = property.shorthand
+    ? program.body.map(entry => constDeclarator(entry, 'matcher')).find(found => found != null)
+    : undefined
+  const value = property.shorthand ? binding?.init : property.value
+  const matcher = value == null ? null : readMatcherValue(unwrapType(value))
   // An array bound to its own name can also be changed through that name.
   if (property.shorthand && Array.isArray(matcher) && isReferencedElsewhere(program, 'matcher', 2))
     return { readable: false }
-  return matcher == null ? { readable: false } : { readable: true, matcher }
+  if (matcher == null) return { readable: false }
+
+  const written = binding ?? property
+  const plain = binding == null ? PLAIN_PROPERTY_REGEX : PLAIN_BINDING_REGEX
+  const runtimeOnly = !plain.test(code.slice(written.start, written.end))
+  return { readable: true, matcher, runtimeOnly }
 }
 
 interface ProxyScope {
@@ -577,6 +599,8 @@ function readVariable(
   scope: ModuleScope,
 ): boolean {
   if (id.type !== 'Identifier' || RESERVED_NAMES.has(id.name)) return false
+  // A redeclared `var` replaces the function read before it.
+  if (id.name === 'proxy' && scope.bound.has(id.name)) return false
   if (exported && id.name === 'proxy') {
     const proxy = asFunction(init)
     if (proxy == null) return false
@@ -662,8 +686,11 @@ export function analyzeProxySource(code: string, fileName: string = 'proxy.ts'):
   const { program, errors } = parseSync(fileName, code)
   if (errors.length > 0) return { requiresRuntime: true, rules: [] }
 
-  const config = readConfigMatcher(program)
-  const rules = config.readable && !keepsRuntime(code) ? readStaticRules(program) : null
+  const config = readConfigMatcher(program, code)
+  const rules =
+    config.readable && config.runtimeOnly !== true && !keepsRuntime(code)
+      ? readStaticRules(program)
+      : null
 
   return {
     requiresRuntime: rules == null,

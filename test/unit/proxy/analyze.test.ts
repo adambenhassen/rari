@@ -722,6 +722,74 @@ describe('analyzeProxySource', () => {
     expect(analysis.matcher).toBeUndefined()
   })
 
+  it.each([
+    ['an object pattern', `export const { version } = metadata`],
+    ['an array pattern', `export const [first, second = 1] = values`],
+    ['a renaming pattern', `export const { config: version, ...others } = metadata`],
+  ])('keeps the matcher beside an exported %s that does not bind config', (_, statement) => {
+    const analysis = analyzeProxySource(`
+      export const config = { matcher: '/admin' }
+      ${statement}
+      ${proxyWith(onPath)}
+    `)
+    expect(analysis.requiresRuntime).toBe(true)
+    expect(analysis.matcher).toBe('/admin')
+  })
+
+  it.each([
+    [
+      'an exported var declared again',
+      `export var proxy = () => null
+       var proxy = () => new Response(null, { status: 403 })`,
+    ],
+    [
+      'an exported var declared twice in one statement',
+      `export var proxy = () => null, proxy = () => new Response(null, { status: 403 })`,
+    ],
+    [
+      'an exported function declared again as a var',
+      `export function proxy() {}
+       var proxy = () => new Response(null, { status: 403 })`,
+    ],
+  ])('requires runtime for %s', (_, code) => {
+    const analysis = analyzeProxySource(code, 'proxy.js')
+    expect(analysis.requiresRuntime).toBe(true)
+    expect(analysis.rules).toEqual([])
+  })
+
+  const rewriteOnPath = `export function proxy(request) {
+    if (request.rariUrl.pathname === '/a') return RariResponse.rewrite(new URL('/b', request.url))
+  }`
+
+  it.each([
+    ['a comment in its array', `export const config = { matcher: [/* paths */ '/a'] }`],
+    ['a comment before its value', `export const config = { matcher: /* paths */ '/a' }`],
+    ['a bracket in an array pattern', `export const config = { matcher: ['/a/[id]'] }`],
+    ['a brace in an array pattern', `export const config = { matcher: ['/a{/b}?'] }`],
+    ['a quote inside a pattern', `export const config = { matcher: "/it's" }`],
+    ['an empty pattern', `export const config = { matcher: ['', '/a'] }`],
+    [
+      'a comment in its shorthand binding',
+      `const matcher = [/* paths */ '/a']\nexport const config = { matcher }`,
+    ],
+  ])('keeps running a proxy whose matcher has %s', (_, configCode) => {
+    const analysis = analyzeProxySource(`${configCode}\n${rewriteOnPath}`)
+    expect(analysis.requiresRuntime).toBe(true)
+    expect(analysis.rules).toEqual([])
+    expect(analysis.matcher).toBeDefined()
+  })
+
+  it.each([
+    ['a string', `export const config = { matcher: '/a/[id]' }`],
+    ['a quoted key', `export const config = { 'matcher': "/a" }`],
+    ['a multiline array', `export const config = {\n matcher: [\n '/a',\n \`/c\`,\n ],\n }`],
+    ['a shorthand binding', `const matcher = ['/a']\nexport const config = { matcher }`],
+  ])('keeps static rules beside a matcher written as %s', (_, configCode) => {
+    const analysis = analyzeProxySource(`${configCode}\n${rewriteOnPath}`)
+    expect(analysis.requiresRuntime).toBe(false)
+    expect(analysis.rules).toHaveLength(1)
+  })
+
   it('keeps the matcher of a config declared beside other bindings', () => {
     const manifest = buildProxyManifest({
       proxyFile: 'src/proxy.ts',
@@ -826,6 +894,10 @@ describe('analyzeProxySource', () => {
     ['a catch parameter', `function helper() { try {} catch (config) { return config } }`],
     ['a loop binding', `function helper(list) { for (const config of list) config.use() }`],
     ['a function expression name', `const helper = function config() { return config }`],
+    [
+      'a classic loop counter',
+      `function helper(list) { for (let config = 0; config < list.length; config++) list[config]() }`,
+    ],
     ['a property of another object', `const other = { config: 1 }\nconst value = other.config`],
     ['a type member', `interface Options { config?: string }`],
     ['a parameter of a declared function', `declare function read(config: string): void`],

@@ -2091,6 +2091,7 @@ ${clientTransformedCode}`
             htmlLimitedBots: options.htmlLimitedBots,
             experimental: options.experimental,
             moduleAnalysisCache,
+            proxy: options.proxy,
           })
 
           builder.setViteBuilder(
@@ -2657,6 +2658,7 @@ ${clientTransformedCode}`
     experimental: options.experimental,
     moduleAnalysisCache,
     mdx: options.mdx,
+    proxy: options.proxy,
   })
 
   const webpackRequirePatchPlugin: Plugin = {

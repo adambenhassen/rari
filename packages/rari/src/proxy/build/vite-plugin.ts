@@ -1,6 +1,6 @@
 import type { Plugin } from 'vite-plus'
 import type { RariPlugin } from '@/vite/plugin/types'
-import { promises as fs } from 'node:fs'
+import { existsSync, promises as fs } from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import { toRariPlugin } from '@/vite/plugin/types'
@@ -20,6 +20,20 @@ interface ProxyFileInfo {
 }
 
 const DEFAULT_PROXY_EXTENSIONS = ['.ts', '.tsx', '.js', '.jsx', '.mts', '.mjs'] as const
+
+/** The `<srcDir>/<proxyFileName>` file that the server build compiles as the proxy. */
+export function findProxyEntry(projectRoot: string, options: ProxyPluginOptions): string | null {
+  const {
+    root = projectRoot,
+    srcDir = 'src',
+    proxyFileName = 'proxy',
+    extensions = DEFAULT_PROXY_EXTENSIONS,
+  } = options
+  const candidates = extensions.map(ext =>
+    path.resolve(path.join(root, srcDir, `${proxyFileName}${ext}`)),
+  )
+  return candidates.find(filePath => existsSync(filePath)) ?? null
+}
 
 export async function findProxyFilePath(
   root: string = process.cwd(),
