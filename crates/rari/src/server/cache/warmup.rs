@@ -310,11 +310,14 @@ async fn warm_route(
         return Ok(());
     }
 
+    // `path` can differ from the page rendered for it, and storage follows the page.
+    let cache_control = state.config.get_cache_control_for_route(&context.pathname);
+
     let render_result = layout_renderer
         .render_route_with_streaming(
             &route_match,
             &context,
-            state.config.get_cache_control_for_route(&context.pathname),
+            cache_control,
             Some(Arc::clone(&request_context)),
             false,
             None,
@@ -340,7 +343,6 @@ async fn warm_route(
     };
 
     let html_cache_key = response::ResponseCache::generate_cache_key(path, None);
-    let cache_control = state.config.get_cache_control_for_route(path);
     let cache_policy = response::RouteCachePolicy::from_cache_control(cache_control, path);
     let response_cache_enabled = cache_policy.enabled
         && state.response_cache.config.enabled
@@ -580,8 +582,9 @@ fn create_warmup_context(route_match: &AppRouteMatch) -> LayoutRenderContext {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::{
-        fs, io,
+        env, fs, io,
         path::PathBuf,
+        process::Command,
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -596,6 +599,7 @@ pub(crate) mod tests {
     use bytes::Bytes;
     use rustc_hash::FxHashMap;
     use tokio::{
+        fs as async_fs,
         sync::{Mutex, Notify},
         time::timeout,
     };
@@ -606,7 +610,7 @@ pub(crate) mod tests {
     };
     use crate::{
         RscHtmlRenderer, RscRenderer,
-        rendering::layout::LayoutHtmlCache,
+        rendering::layout::{LayoutHtmlCache, component_dist_path, create_component_id},
         runtime::JsExecutionRuntime,
         server::{
             FallbackHtmlCache, ServerState,
@@ -766,15 +770,73 @@ pub(crate) mod tests {
         }
     }
 
+    /// Runs `test` in a process of its own, where it may set the process-wide config that
+    /// rendering needs and other tests rely on being unset. Returns false inside that process.
+    fn passed_in_own_process(test: &str) -> Result<bool, String> {
+        const ISOLATED_TEST: &str = "RARI_ISOLATED_TEST";
+
+        if env::var_os(ISOLATED_TEST).is_some() {
+            return Ok(false);
+        }
+        let output = env::current_exe()
+            .and_then(|exe| {
+                Command::new(exe)
+                    .args(["--exact", test, "--nocapture"])
+                    .env(ISOLATED_TEST, "1")
+                    .output()
+            })
+            .map_err(|error| format!("run isolated test: {error}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated test {test} failed:\n{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(true)
+    }
+
+    /// Writes and registers a page that both HTML and RSC renders can resolve.
+    async fn register_test_page(
+        state: &ServerState,
+        file: &str,
+        page: &str,
+    ) -> Result<TestModuleCleanup, String> {
+        let module = component_dist_path(&state.project_root.join("dist/server"), file);
+        let cleanup = TestModuleCleanup(module.clone());
+        let module_dir = module
+            .parent()
+            .ok_or_else(|| format!("module {} has no parent directory", module.display()))?;
+        async_fs::create_dir_all(module_dir)
+            .await
+            .map_err(|error| format!("create module directory: {error}"))?;
+        async_fs::write(&module, format!("export default {page}"))
+            .await
+            .map_err(|error| format!("write page module: {error}"))?;
+        let id = create_component_id(file);
+        // The HTML render also resolves the error boundary that wraps every page.
+        let boundary = "virtual:error-boundary-wrapper.tsx";
+        let register = format!(
+            "globalThis['{id}'] = {page}; \
+             const rari = (globalThis['~rari'] ??= {{}}); \
+             rari.clientReferenceManifest = {{ '{boundary}#ErrorBoundaryWrapper': \
+               {{ id: '{boundary}', chunks: [], name: 'ErrorBoundaryWrapper' }} }}; \
+             rari.ssrModules = {{ ...rari.ssrModules, '{boundary}': \
+               {{ ErrorBoundaryWrapper: (props) => props.children }} }}; true"
+        );
+        state
+            .js_runtime
+            .broadcast_script("register_test_page", &register)
+            .await
+            .map_err(|error| format!("register page: {error}"))?;
+        Ok(cleanup)
+    }
+
     #[tokio::test]
     async fn headerless_rsc_entries_are_hits_only_for_public_routes() -> Result<(), String> {
         use axum::{body::to_bytes, http::Uri};
         use tokio::fs;
 
-        use crate::{
-            rendering::layout::{component_dist_path, create_component_id},
-            server::routing::app_router::{AppRouteEntry, AppRouteManifest, AppRouter},
-        };
+        use crate::server::routing::app_router::{AppRouteEntry, AppRouteManifest, AppRouter};
 
         let mut state = test_server_state(
             Arc::default(),
@@ -859,6 +921,167 @@ pub(crate) mod tests {
                 assert_eq!(body, "seeded RSC");
             } else {
                 assert!(String::from_utf8_lossy(&body).contains("fresh RSC render"));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn warmup_stores_a_page_only_under_the_policy_of_the_page_it_rendered()
+    -> Result<(), String> {
+        use std::iter;
+
+        use axum::http::Uri;
+
+        use super::warm_route;
+        use crate::server::routing::app_router::{AppRouteEntry, AppRouteManifest, AppRouter};
+
+        if passed_in_own_process(
+            "server::cache::warmup::tests::warmup_stores_a_page_only_under_the_policy_of_the_page_it_rendered",
+        )? {
+            return Ok(());
+        }
+        Config::set_global(Config::new(Mode::Production)).map_err(|_| "set global config")?;
+
+        // `/p?x=1` is a warmup path the router reads as `/p`.
+        let paths = ["/p?x=1", "/q"];
+        let generations = Arc::new(WarmupGenerations::new(paths.map(String::from).to_vec()));
+        let mut state = test_server_state(
+            generations,
+            Arc::new(StaticFastCache::new()),
+            Arc::new(ResponseCache::new(CacheConfig::default())),
+        );
+        let file = "__warmup_policy/page.tsx";
+        let _module_cleanup =
+            register_test_page(&state, file, "function Page() { return 'warmed render' }").await?;
+
+        let config = Arc::make_mut(&mut state.config);
+        config.server.origin = Some("http://localhost".to_string());
+        config.caching.routes.insert("/*".to_string(), "private, max-age=60".to_string());
+        for public in ["/p%3Fx=1", "/q"] {
+            config.caching.routes.insert(public.to_string(), "public, max-age=60".to_string());
+        }
+        let router = Arc::new(AppRouter::new(AppRouteManifest {
+            routes: vec![AppRouteEntry {
+                path: "/[slug]".to_string(),
+                file_path: file.to_string(),
+                component_id: None,
+                css: Vec::new(),
+                segments: Vec::new(),
+                params: Vec::new(),
+                is_dynamic: true,
+                static_params: None,
+            }],
+            layouts: Vec::new(),
+            loading: Vec::new(),
+            errors: Vec::new(),
+            not_found: Vec::new(),
+            templates: Vec::new(),
+            generated: "test".to_string(),
+        }));
+
+        state.app_router = Some(Arc::clone(&router));
+
+        for path in paths {
+            warm_route(&state, &router, path)
+                .await
+                .map_err(|error| format!("warm {path}: {error}"))?;
+        }
+
+        assert!(state.static_fast_cache.contains_key("/q"), "a public page is warmed");
+        assert!(!state.static_fast_cache.contains_key("/p?x=1"));
+        for mode in [None, Some("rsc")] {
+            let key = ResponseCache::generate_cache_key_with_mode("/p?x=1", None, mode, None);
+            assert!(state.response_cache.get(&key).await.is_none(), "{key}");
+        }
+        for accept in ["text/html", "text/x-component"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("accept", HeaderValue::from_static(accept));
+            let response = handle_app_route(
+                State(state.clone()),
+                Uri::from_static("/p?x=1"),
+                Query(iter::once(("x".to_string(), "1".to_string())).collect()),
+                headers,
+                None,
+            )
+            .await
+            .map_err(|error| format!("GET /p?x=1 as {accept}: {error}"))?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_ne!(response.headers()["x-cache"], "HIT", "{accept}");
+            assert_eq!(response.headers()["cache-control"], "private, max-age=60", "{accept}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_trimmed_request_path_gets_the_policy_of_the_page_it_renders() -> Result<(), String> {
+        use axum::{body::to_bytes, http::Uri};
+
+        use crate::server::routing::app_router::{AppRouteEntry, AppRouteManifest, AppRouter};
+
+        if passed_in_own_process(
+            "server::cache::warmup::tests::a_trimmed_request_path_gets_the_policy_of_the_page_it_renders",
+        )? {
+            return Ok(());
+        }
+        Config::set_global(Config::new(Mode::Production)).map_err(|_| "set global config")?;
+
+        let mut state = test_server_state(
+            Arc::default(),
+            Arc::new(StaticFastCache::new()),
+            Arc::new(ResponseCache::new(CacheConfig::default())),
+        );
+        let file = "__trimmed_path/page.tsx";
+        let _module_cleanup =
+            register_test_page(&state, file, "function Page() { return 'private render' }").await?;
+
+        let config = Arc::make_mut(&mut state.config);
+        config.caching.routes.insert("/p".to_string(), "private, max-age=60".to_string());
+        state.app_router = Some(Arc::new(AppRouter::new(AppRouteManifest {
+            routes: vec![AppRouteEntry {
+                path: "/p".to_string(),
+                file_path: file.to_string(),
+                component_id: None,
+                css: Vec::new(),
+                segments: Vec::new(),
+                params: Vec::new(),
+                is_dynamic: false,
+                static_params: None,
+            }],
+            layouts: Vec::new(),
+            loading: Vec::new(),
+            errors: Vec::new(),
+            not_found: Vec::new(),
+            templates: Vec::new(),
+            generated: "test".to_string(),
+        })));
+
+        // hyper accepts raw UTF-8 in a path, and the router trims U+3000 as whitespace.
+        let uri: Uri = "/p\u{3000}".parse().map_err(|error| format!("parse URI: {error}"))?;
+        for accept in ["text/html", "text/x-component"] {
+            for attempt in 1..=2 {
+                let mut headers = HeaderMap::new();
+                headers.insert("accept", HeaderValue::from_static(accept));
+                let response = handle_app_route(
+                    State(state.clone()),
+                    uri.clone(),
+                    Query(FxHashMap::default()),
+                    headers,
+                    None,
+                )
+                .await
+                .map_err(|error| format!("GET as {accept}: {error}"))?;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    response.headers()["cache-control"],
+                    "private, max-age=60",
+                    "{accept} request {attempt}"
+                );
+                assert_ne!(response.headers()["x-cache"], "HIT", "{accept} request {attempt}");
+                let body = to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .map_err(|error| format!("read response body: {error}"))?;
+                assert!(String::from_utf8_lossy(&body).contains("private render"), "{accept}");
             }
         }
         Ok(())

@@ -1,6 +1,7 @@
 #![expect(clippy::missing_errors_doc, clippy::too_many_lines)]
 
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     env,
     fmt::{self, Display, Formatter},
@@ -16,7 +17,11 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::server::{cache::handler::MemoryConfig, image::ImageConfig};
+use crate::server::{
+    cache::{handler::MemoryConfig, response::allows_shared_cache},
+    image::ImageConfig,
+    routing::match_path::{decode_path_segment, path_segments},
+};
 
 pub static GLOBAL_CONFIG: OnceLock<Config> = OnceLock::new();
 
@@ -365,11 +370,17 @@ enum RoutePattern {
 
 impl RoutePattern {
     fn from_pattern(pattern: &str) -> Self {
+        // A wildcard takes a canonical path's escapes whole, so a rule cannot match inside one.
+        // Every `%` there starts one of these three.
+        Self::with_wildcard(pattern, "(?:%25|%2F|%2A|[^%])*")
+    }
+
+    fn with_wildcard(pattern: &str, wildcard: &str) -> Self {
         if let Some(prefix) = pattern.strip_suffix("/*") {
             Self::Prefix(prefix.to_string())
         } else if pattern.contains('*') {
             let escaped = regex::escape(pattern);
-            let regex_pattern = escaped.cow_replace(r"\*", ".*");
+            let regex_pattern = escaped.cow_replace(r"\*", wildcard);
             match regex::Regex::new(&format!("^{regex_pattern}$")) {
                 Ok(regex) => Self::Regex(regex),
                 Err(_) => Self::Exact(pattern.to_string()),
@@ -390,6 +401,79 @@ impl RoutePattern {
     }
 }
 
+/// One decoded segment, written so that it cannot be read as two segments, as another encoded
+/// segment or as a rule's wildcard.
+fn escape_segment(segment: &str) -> String {
+    segment.cow_replace('%', "%25").cow_replace('/', "%2F").cow_replace('*', "%2A").into_owned()
+}
+
+/// `path` as the router reads it: one string for every spelling of the same segments.
+fn canonical_path(path: &str) -> Cow<'_, str> {
+    // Most paths already are that string. This runs on cache hits, so they are not rebuilt.
+    let is_canonical = !path.contains(['%', '*'])
+        && !path.contains("//")
+        && (path == "/" || path.starts_with('/') && !path.ends_with('/'));
+    if is_canonical {
+        return Cow::Borrowed(path);
+    }
+    let segments: Vec<String> =
+        path_segments(path).map(|segment| escape_segment(&decode_path_segment(segment))).collect();
+    Cow::Owned(format!("/{}", segments.join("/")))
+}
+
+/// `path` without its empty segments and with its escapes as written.
+fn joined_segments(path: &str) -> String {
+    // As in `canonical_rule`, a leading `*` already covers the slash.
+    let root = if path.starts_with('*') { "" } else { "/" };
+    format!("{root}{}", path_segments(path).collect::<Vec<_>>().join("/"))
+}
+
+/// A rule read the same way as a path. Only a `*` written as such stays a wildcard.
+fn canonical_rule(rule: &str) -> String {
+    let segments: Vec<String> = path_segments(rule)
+        .map(|segment| {
+            // A segment that does not decode as a whole is kept whole, literals and all.
+            let decodes = urlencoding::decode(segment).is_ok();
+            let literals: Vec<String> = segment
+                .split('*')
+                .map(|literal| {
+                    if decodes {
+                        escape_segment(&decode_path_segment(literal))
+                    } else {
+                        escape_segment(literal)
+                    }
+                })
+                .collect();
+            literals.join("*")
+        })
+        .collect();
+    // A leading `*` already covers the slash. Adding one would turn `*` into the prefix `/*`.
+    let root = if rule.starts_with('*') { "" } else { "/" };
+    format!("{root}{}", segments.join("/"))
+}
+
+/// The one form a rule is matched under. In a `/*` rule every earlier `*` is literal text, so it
+/// is written as a path's is. A leading one then no longer covers the slash.
+fn compiled_rule(rule: &str) -> String {
+    let typed = canonical_rule(rule);
+    match typed.strip_suffix("/*") {
+        Some(prefix) => {
+            let root = if prefix.starts_with('*') { "/" } else { "" };
+            format!("{root}{}/*", prefix.cow_replace('*', "%2A"))
+        }
+        None => typed,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompiledRoutes {
+    exact: FxHashMap<String, String>,
+    patterns: Vec<(RoutePattern, String)>,
+    /// Wildcard rules that hold escapes: as written and with their empty segments dropped, then
+    /// as read and the policy. Those that turn storage off come first.
+    as_written: Vec<([RoutePattern; 2], RoutePattern, String)>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct CacheControlConfig {
@@ -404,7 +488,7 @@ pub struct CacheControlConfig {
 pub struct CacheControlRoutes {
     rules: FxHashMap<String, String>,
     #[serde(skip)]
-    patterns: OnceLock<Vec<(RoutePattern, String)>>,
+    compiled: OnceLock<CompiledRoutes>,
 }
 
 impl Deref for CacheControlRoutes {
@@ -417,26 +501,42 @@ impl Deref for CacheControlRoutes {
 
 impl CacheControlRoutes {
     pub fn insert(&mut self, pattern: String, cache_control: String) -> Option<String> {
-        self.patterns = OnceLock::new();
+        self.compiled = OnceLock::new();
         self.rules.insert(pattern, cache_control)
     }
 
     pub fn remove(&mut self, pattern: &str) -> Option<String> {
-        self.patterns = OnceLock::new();
+        self.compiled = OnceLock::new();
         self.rules.remove(pattern)
     }
 
-    fn compile_patterns(&self) -> Vec<(RoutePattern, String)> {
-        let mut routes: Vec<_> = self
+    fn compile(&self) -> CompiledRoutes {
+        // Among rules for one path, a rule that turns storage off wins, then the one an unencoded
+        // path matches, then the one spelled as the path.
+        let mut ranked: Vec<_> =
+            self.rules.iter().map(|(rule, policy)| (compiled_rule(rule), rule, policy)).collect();
+        ranked.sort_by_cached_key(|(path, rule, policy)| {
+            let unencoded = path.cow_replace("%2A", "*");
+            (allows_shared_cache(policy), unencoded != rule.as_str(), path != *rule, *rule)
+        });
+        let mut exact = FxHashMap::default();
+        for (path, _, policy) in ranked {
+            exact.entry(path).or_insert_with(|| policy.clone());
+        }
+
+        // Built in the order of `rules`, which decides between overlapping wildcards.
+        let mut patterns: Vec<_> = self
             .rules
-            .iter()
-            .filter(|(pattern, _)| pattern.contains('*'))
-            .map(|(pattern, cache_control)| {
-                (RoutePattern::from_pattern(pattern), cache_control.clone())
+            .keys()
+            .filter(|rule| rule.contains('*'))
+            .filter_map(|rule| {
+                let path = compiled_rule(rule);
+                let policy = exact.get(&path)?.clone();
+                Some((RoutePattern::from_pattern(&path), policy))
             })
             .collect();
 
-        routes.sort_by(|(a, _), (b, _)| {
+        patterns.sort_by(|(a, _), (b, _)| {
             #[expect(
                 clippy::match_same_arms,
                 reason = "Explicit ordering is clearer than merged patterns for documentation"
@@ -454,18 +554,77 @@ impl CacheControlRoutes {
             }
         });
 
-        routes
+        // Such a rule can match a path as written and not once both are read, as `/%61*` does
+        // `/%61x%FF`. It keeps matching.
+        let mut as_written: Vec<_> = self
+            .rules
+            .keys()
+            .filter(|rule| rule.contains('*') && rule.contains('%'))
+            .filter_map(|rule| {
+                let path = compiled_rule(rule);
+                let policy = exact.get(&path)?.clone();
+                // Dropping empty segments can take away one a wildcard matched, so both stay.
+                let written = [rule, &joined_segments(rule)]
+                    .map(|written| RoutePattern::with_wildcard(written, ".*"));
+                Some((written, RoutePattern::from_pattern(&path), policy))
+            })
+            .collect();
+        as_written.sort_by_cached_key(|(.., policy)| allows_shared_cache(policy));
+
+        CompiledRoutes { exact, patterns, as_written }
     }
 
     fn lookup(&self, path: &str) -> Option<&str> {
-        if let Some(policy) = self.rules.get(path) {
+        if self.rules.is_empty() {
+            return None;
+        }
+        let compiled = self.compiled.get_or_init(|| self.compile());
+        let canonical = canonical_path(path);
+        // The rule for this very page.
+        if let Some(policy) = compiled.exact.get(&*canonical) {
             return Some(policy);
         }
-        self.patterns
-            .get_or_init(|| self.compile_patterns())
-            .iter()
-            .find(|(pattern, _)| pattern.matches(path))
-            .map(|(_, policy)| policy.as_str())
+
+        // A page with a `*` may be a wildcard rule's own text, typed or encoded.
+        let own = canonical
+            .contains("%2A")
+            .then(|| compiled.exact.get(&*canonical.cow_replace("%2A", "*")))
+            .flatten();
+        // Each of these rules holds an escape, so only a path with one matches as written.
+        let joined =
+            (!compiled.as_written.is_empty() && path.contains('%')).then(|| joined_segments(path));
+        let written = joined.and_then(|joined| {
+            compiled
+                .as_written
+                .iter()
+                .find(|([written, without_empty], read, _)| {
+                    (written.matches(path) || without_empty.matches(&joined))
+                        && !read.matches(&canonical)
+                })
+                .map(|(.., policy)| policy)
+        });
+        let read = || {
+            compiled
+                .patterns
+                .iter()
+                .find(|(pattern, _)| pattern.matches(&canonical))
+                .map(|(_, policy)| policy)
+        };
+        // A match as written that stores gives way to any rule that matches the path as read.
+        let wildcard = match written {
+            Some(policy) if !allows_shared_cache(policy) => written,
+            _ => read().or(written),
+        };
+
+        match (own, wildcard) {
+            (Some(own), Some(wildcard))
+                if allows_shared_cache(own) && !allows_shared_cache(wildcard) =>
+            {
+                Some(wildcard)
+            }
+            _ => own.or(wildcard),
+        }
+        .map(String::as_str)
     }
 }
 
@@ -1296,6 +1455,247 @@ mod tests {
 
         let cache_control = config.get_cache_control_for_route("/api/private");
         assert_eq!(cache_control, "no-cache");
+    }
+
+    fn config_with_rules(rules: &[(&str, &str)]) -> Config {
+        let mut config = Config::default();
+        for (rule, policy) in rules {
+            config.caching.routes.insert((*rule).to_string(), (*policy).to_string());
+        }
+        config
+    }
+
+    #[test]
+    fn test_cache_control_reads_a_path_as_the_router_does() {
+        for policy in ["private", "no-store", "no-cache"] {
+            let config = config_with_rules(&[("/account/*", policy)]);
+            for path in ["/%61ccount/x", "//account/x", "/account//x/"] {
+                assert_eq!(config.get_cache_control_for_route(path), policy, "{path}");
+            }
+        }
+
+        let config = config_with_rules(&[("/", "no-store"), ("/p", "private")]);
+        for path in ["/p/", "//p", "/%70"] {
+            assert_eq!(config.get_cache_control_for_route(path), "private", "{path}");
+        }
+        assert_eq!(config.get_cache_control_for_route("//"), "no-store");
+    }
+
+    #[test]
+    fn test_cache_control_decodes_a_segment_once_and_keeps_an_encoded_slash() {
+        let config = config_with_rules(&[
+            ("/*", "private"),
+            ("/news/*", "public, max-age=60"),
+            ("/p", "public, max-age=30"),
+        ]);
+        assert_eq!(config.get_cache_control_for_route("/news/x"), "public, max-age=60");
+        assert_eq!(config.get_cache_control_for_route("/news%2Fx"), "private");
+        assert_eq!(config.get_cache_control_for_route("/%2570"), "private");
+
+        let config = config_with_rules(&[("/a%2Fb", "no-store"), ("/%2570", "no-cache")]);
+        assert_eq!(config.get_cache_control_for_route("/a%2fb"), "no-store");
+        assert_eq!(config.get_cache_control_for_route("/%2570"), "no-cache");
+        let default = Config::default().caching.server_components;
+        assert_eq!(config.get_cache_control_for_route("/a/b"), default);
+        assert_eq!(config.get_cache_control_for_route("/%70"), default);
+    }
+
+    #[test]
+    fn test_cache_control_reads_a_rule_as_the_router_reads_a_path() {
+        for rule in ["/p/", "//p", "/%70", "p"] {
+            let config = config_with_rules(&[(rule, "private")]);
+            assert_eq!(config.get_cache_control_for_route("/p"), "private", "{rule}");
+        }
+
+        let config = config_with_rules(&[
+            ("/caf%C3%A9", "no-store"),
+            ("/%FF", "no-cache"),
+            ("/shop//%61/*/", "private"),
+        ]);
+        assert_eq!(config.get_cache_control_for_route("/caf%C3%A9"), "no-store");
+        assert_eq!(config.get_cache_control_for_route("/caf\u{e9}"), "no-store");
+        assert_eq!(config.get_cache_control_for_route("/%FF"), "no-cache");
+        assert_eq!(config.get_cache_control_for_route("/shop/a/price"), "private");
+    }
+
+    #[test]
+    fn test_cache_control_keeps_an_encoded_asterisk_literal() {
+        let config = config_with_rules(&[("/a%2A", "private"), ("/b%2A/*", "no-store")]);
+        let default = Config::default().caching.server_components;
+        assert_eq!(config.get_cache_control_for_route("/a%2A"), "private");
+        assert_eq!(config.get_cache_control_for_route("/a*"), "private");
+        assert_eq!(config.get_cache_control_for_route("/ab"), default);
+        assert_eq!(config.get_cache_control_for_route("/b%2A/x"), "no-store");
+        assert_eq!(config.get_cache_control_for_route("/bb/x"), default);
+    }
+
+    #[test]
+    fn test_cache_control_gives_an_encoded_asterisk_the_wildcard_precedence() {
+        let config = config_with_rules(&[("/a*/c", "public, max-age=60"), ("/a%2A/*", "private")]);
+        for path in ["/a*/c", "/a%2A/c", "/a%2a/c", "//a%2A/c/"] {
+            assert_eq!(config.get_cache_control_for_route(path), "private", "{path}");
+        }
+    }
+
+    #[test]
+    fn test_cache_control_matches_a_typed_asterisk_against_the_rule_text() {
+        let config = config_with_rules(&[
+            ("/*", "max-age=1"),
+            ("/a*/*", "max-age=2"),
+            ("/d%2A/*", "private"),
+        ]);
+        assert_eq!(config.get_cache_control_for_route("/a*/x"), "max-age=2");
+        assert_eq!(config.get_cache_control_for_route("/d*/x"), "private");
+
+        // The rule for the page itself beats the wildcard's own text, however the URL is spelled.
+        for (wildcard, literal) in [("max-age=2", "private"), ("private", "max-age=2")] {
+            let config = config_with_rules(&[("/a*/c", wildcard), ("/a%2A/c", literal)]);
+            for path in ["/a*/c", "/a%2A/c"] {
+                assert_eq!(config.get_cache_control_for_route(path), literal, "{path}");
+            }
+        }
+
+        // The wildcard's own text decides for both spellings too.
+        let config = config_with_rules(&[("/*", "max-age=1"), ("/a*/c", "private")]);
+        for path in ["/a*/c", "/a%2A/c"] {
+            assert_eq!(config.get_cache_control_for_route(path), "private", "{path}");
+        }
+    }
+
+    #[test]
+    fn test_cache_control_keeps_the_precedence_of_unencoded_paths() {
+        let config = config_with_rules(&[
+            ("/*", "max-age=1"),
+            ("/a/*/c", "max-age=2"),
+            ("*.js", "max-age=3"),
+        ]);
+        assert_eq!(config.get_cache_control_for_route("/a/b/c"), "max-age=1");
+        assert_eq!(config.get_cache_control_for_route("/a/*/c"), "max-age=2");
+
+        let config = config_with_rules(&[("*.js", "max-age=3"), ("/foo/*", "max-age=4")]);
+        assert_eq!(config.get_cache_control_for_route("/static/app.js"), "max-age=3");
+        assert_eq!(config.get_cache_control_for_route("/foo"), "max-age=4");
+        assert_eq!(config.get_cache_control_for_route("/foo/app.js"), "max-age=4");
+    }
+
+    #[test]
+    fn test_cache_control_rules_for_one_path_prefer_the_one_without_storage() {
+        for off in ["private", "no-store", "no-cache"] {
+            for (storing, refusing) in [("/p", "/p/"), ("/p/", "/p"), ("/%70", "//p")] {
+                let config = config_with_rules(&[(storing, "public, max-age=60"), (refusing, off)]);
+                assert_eq!(config.get_cache_control_for_route("/p"), off, "{refusing}");
+            }
+
+            let config = config_with_rules(&[("/a/*", "public, max-age=60"), ("/%61/*", off)]);
+            assert_eq!(config.get_cache_control_for_route("/a/x"), off);
+        }
+
+        // Both store: the rule spelled as the path keeps deciding.
+        let config =
+            config_with_rules(&[("/p/", "max-age=1"), ("/p", "max-age=2"), ("/%70", "max-age=3")]);
+        assert_eq!(config.get_cache_control_for_route("/p/"), "max-age=2");
+    }
+
+    #[test]
+    fn test_cache_control_wildcards_cover_an_encoded_newline() {
+        let config = config_with_rules(&[("/shop/*/price", "private")]);
+        assert_eq!(config.get_cache_control_for_route("/shop/a%0Ab/price"), "private");
+    }
+
+    #[test]
+    fn test_cache_control_reads_a_literal_asterisk_in_a_prefix_rule_in_both_spellings() {
+        let config = config_with_rules(&[("/a*/*", "private")]);
+        for path in ["/a*/x", "/a%2A/x", "//a%2a/"] {
+            assert_eq!(config.get_cache_control_for_route(path), "private", "{path}");
+        }
+
+        // Two spellings of one prefix are one rule: the one without storage wins for both URLs.
+        for rules in [
+            [("/*", "private"), ("/a%2A/*", "private"), ("/%61*/*", "max-age=1")],
+            [("/*", "max-age=1"), ("/a%2A/*", "max-age=1"), ("/a*/*", "private")],
+            [("/*", "max-age=1"), ("/a*/*", "max-age=1"), ("/a%2A/*", "private")],
+        ] {
+            let config = config_with_rules(&rules);
+            for path in ["/a*/x", "/a%2A/x"] {
+                assert_eq!(config.get_cache_control_for_route(path), "private", "{path} {rules:?}");
+            }
+        }
+
+        // A leading `*` that is literal text does not stand in for the slash.
+        let config = config_with_rules(&[("*team/*", "private"), ("/%2Ateam/*", "max-age=1")]);
+        for path in ["/*team/x", "/%2Ateam/x"] {
+            assert_eq!(config.get_cache_control_for_route(path), "private", "{path}");
+        }
+
+        // Both store: the rule an unencoded path matches decides.
+        let config = config_with_rules(&[("/a%2A/*", "max-age=1"), ("/a*/*", "max-age=2")]);
+        for path in ["/a*/x", "/a%2A/x"] {
+            assert_eq!(config.get_cache_control_for_route(path), "max-age=2", "{path}");
+        }
+    }
+
+    #[test]
+    fn test_cache_control_keeps_an_encoded_rule_matching_as_written() {
+        for (rule, path) in [("/%61*", "/%61x%FF"), ("/%61*/b", "/%61x%FF/b"), ("/%6*", "/%61")] {
+            let config = config_with_rules(&[(rule, "private")]);
+            assert_eq!(config.get_cache_control_for_route(path), "private", "{rule} {path}");
+        }
+
+        let config = config_with_rules(&[("//%61*/", "private")]);
+        for path in ["/%61x%FF", "//%61x%FF", "/%61x%FF/"] {
+            assert_eq!(config.get_cache_control_for_route(path), "private", "{path}");
+        }
+
+        // A wildcard that took an empty segment as written still does.
+        let config = config_with_rules(&[("/%61/*/b", "private")]);
+        assert_eq!(config.get_cache_control_for_route("/%61//b"), "private");
+
+        // A rule that still matches once both are read takes its usual precedence.
+        let config =
+            config_with_rules(&[("/%6Eews/*", "private"), ("/news/open/*", "public, max-age=60")]);
+        assert_eq!(config.get_cache_control_for_route("/%6Eews/open/x"), "public, max-age=60");
+
+        // A storing rule keeps matching too, behind every rule that matches the path as read.
+        for (rules, policy) in [
+            (&[("/%61*", "max-age=2")][..], "max-age=2"),
+            (&[("/%61*", "max-age=2"), ("/*", "max-age=1")], "max-age=1"),
+            (&[("/%61*", "max-age=2"), ("/*", "private")], "private"),
+            (&[("/%61*", "private"), ("/*", "max-age=1")], "private"),
+            (&[("/%61*", "max-age=2"), ("/a*", "private")], "private"),
+        ] {
+            let config = config_with_rules(rules);
+            assert_eq!(config.get_cache_control_for_route("/%61x%FF"), policy, "{rules:?}");
+        }
+    }
+
+    #[test]
+    fn test_cache_control_keeps_a_rule_segment_that_does_not_decode() {
+        let config = config_with_rules(&[("/%61*%FF", "private")]);
+        assert_eq!(config.get_cache_control_for_route("/%61x%FF"), "private");
+    }
+
+    #[test]
+    fn test_cache_control_wildcards_do_not_split_an_escape() {
+        let config = config_with_rules(&[("/*A", "private"), ("/*5", "no-store")]);
+        let default = Config::default().caching.server_components;
+        for path in ["/p*", "/p%2A", "/p%25"] {
+            assert_eq!(config.get_cache_control_for_route(path), default, "{path}");
+        }
+        assert_eq!(config.get_cache_control_for_route("/p*A"), "private");
+    }
+
+    #[test]
+    fn test_cache_control_does_no_work_without_rules_or_for_a_canonical_path() {
+        let config = Config::default();
+        config.get_cache_control_for_route("//%70/");
+        assert!(config.caching.routes.compiled.get().is_none());
+
+        for path in ["/", "/a", "/a/b.js"] {
+            assert!(matches!(canonical_path(path), Cow::Borrowed(_)), "{path}");
+        }
+        for (path, canonical) in [("", "/"), ("//", "/"), ("a", "/a"), ("/a/", "/a")] {
+            assert_eq!(canonical_path(path), canonical, "{path}");
+        }
     }
 
     #[test]

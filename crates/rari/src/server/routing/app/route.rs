@@ -863,7 +863,10 @@ pub async fn handle_app_route(
         Arc::clone(&state.layout_html_cache),
     );
 
-    let route_cache_control = LazyCell::new(|| state.config.get_cache_control_for_route(path));
+    // Not `path`: the router also trims it, so only the matched pathname names the rendered page.
+    let policy_path = route_match.pathname.clone();
+    let route_cache_control =
+        LazyCell::new(|| state.config.get_cache_control_for_route(&policy_path));
     let lookup_key = match render_mode {
         RenderMode::Ssr => Some(response_cache_key(path, query_params_ref, None, cookie_header)),
         RenderMode::RscNavigation

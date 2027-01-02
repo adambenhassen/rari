@@ -35,6 +35,34 @@ for (const [path, accept] of [
   })
 }
 
+// The router reads each of these as /p. They are sent without a cookie, so a stored render
+// of the first request would answer the second.
+for (const path of ['/p/', '//p', '/%70']) {
+  for (const accept of ['text/html', 'text/x-component']) {
+    test(`the private rule for /p covers ${accept} requests to ${path}`, async ({
+      request,
+      baseURL,
+    }) => {
+      const markers: string[] = []
+      for (let attempt = 0; attempt < 2; attempt++) {
+        // Joined by hand: resolving `//p` against the base URL would read `p` as a host.
+        const response = await request.get(`${baseURL ?? ''}${path}`, {
+          headers: { Accept: accept },
+          maxRedirects: 0,
+        })
+        expect(response.status()).toBe(200)
+        expect(response.headers()['content-type']).toContain(accept)
+        expect(response.headers()['cache-control']).toBe('private, max-age=3600')
+        expect(response.headers()['x-cache']).not.toBe('HIT')
+        const marker = /private-render-[\da-f-]{36}/.exec(await response.text())?.[0]
+        expect(marker).toBeDefined()
+        markers.push(marker ?? '')
+      }
+      expect(markers[1]).not.toBe(markers[0])
+    })
+  }
+}
+
 for (const accept of ['text/html', 'text/x-component']) {
   test(`a proxy private response stays out of the shared caches for ${accept}`, async ({
     request,

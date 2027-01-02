@@ -1,12 +1,21 @@
+use std::borrow::Cow;
+
 use rustc_hash::FxHashMap;
 
 use super::types::ParamValue;
 
+// How the router reads a path. The cache policy lookup reads paths with these too, so that a page
+// gets the rule written for it however its URL is spelled.
+pub(crate) fn path_segments(path: &str) -> impl Iterator<Item = &str> {
+    path.split('/').filter(|s| !s.is_empty())
+}
+
+pub(crate) fn decode_path_segment(segment: &str) -> Cow<'_, str> {
+    urlencoding::decode(segment).unwrap_or(Cow::Borrowed(segment))
+}
+
 fn parse_decoded_path_segments(path: &str) -> Vec<String> {
-    path.split('/')
-        .filter(|s| !s.is_empty())
-        .map(|s| urlencoding::decode(s).unwrap_or_else(|_| s.to_string().into()).into_owned())
-        .collect()
+    path_segments(path).map(|s| decode_path_segment(s).into_owned()).collect()
 }
 
 pub fn match_route_pattern(
