@@ -759,7 +759,8 @@ describe('analyzeProxySource', () => {
     [
       'a global trailing slash strip',
       `export function proxy(request) {
-         if (request.rariUrl.pathname.replace(/\\/+$/g, '') === '/a') ${redirect}
+         const normalizedPath = request.rariUrl.pathname.replace(/\\/+$/g, '')
+         if (normalizedPath === '/a') ${redirect}
        }`,
     ],
     [
@@ -776,6 +777,84 @@ describe('analyzeProxySource', () => {
     expect(analysis.rules).toEqual([
       { source: '/a', type: 'redirect', destination: '/b', permanent: true },
     ])
+  })
+
+  // The server also matches a rule against other slash spellings of its source.
+  it.each([
+    [
+      'a request parameter of another name',
+      `export function proxy(req) {
+         if (req.rariUrl.pathname === '/a') return RariResponse.rewrite(new URL('/b', req.url))
+       }`,
+    ],
+    [
+      'a pathname held under another name',
+      proxyWith(`const path = request.rariUrl.pathname\n if (path === '/a') ${redirect}`),
+    ],
+    [
+      'parenthesized comparisons',
+      proxyWith(`if ((request.rariUrl.pathname === '/a')) ${redirect}`),
+    ],
+    [
+      'comparisons of two pathname names',
+      proxyWith(`const { pathname } = request.rariUrl
+        if (pathname === '/a' || request.rariUrl.pathname === '/c') ${redirect}`),
+    ],
+    [
+      'a trailing comma in the redirect',
+      proxyWith(`if (request.rariUrl.pathname === '/a')
+        return RariResponse.redirect(new URL('/b', request.url), 308,)`),
+    ],
+    ['a runtime marker in a comment', proxyWith(`// no await needed\n ${onPath}`)],
+    [
+      'an inline trailing slash strip',
+      proxyWith(`if (request.rariUrl.pathname.replace(/\\/$/, '') === '/a') ${redirect}`),
+    ],
+  ])('keeps running a proxy with %s', (_, code) => {
+    const analysis = analyzeProxySource(code)
+    expect(analysis.requiresRuntime).toBe(true)
+    expect(analysis.rules).toEqual([])
+  })
+
+  it.each([
+    ['a parameter', `function helper(config) { return config }`],
+    ['a destructured parameter', `const helper = ({ options: [config] = [] }) => config`],
+    ['a rest parameter', `function helper(...config) { return config }`],
+    ['a local constant', `function helper() { const config = {}\n return config }`],
+    ['a hoisted variable', `function helper() { config = 1\n if (true) { var config } }`],
+    ['a block binding', `{ const config = {}\n config.matcher = '/b' }`],
+    ['a catch parameter', `function helper() { try {} catch (config) { return config } }`],
+    ['a loop binding', `function helper(list) { for (const config of list) config.use() }`],
+    ['a function expression name', `const helper = function config() { return config }`],
+    ['a property of another object', `const other = { config: 1 }\nconst value = other.config`],
+    ['a type member', `interface Options { config?: string }`],
+    ['a parameter of a declared function', `declare function read(config: string): void`],
+    ['a parameter of a function type', `type Read = (config: string) => void`],
+  ])('keeps the matcher beside %s of the same name', (_, helper) => {
+    const analysis = analyzeProxySource(`
+      export const config = { matcher: '/admin' }
+      ${helper}
+      export function proxy(request) {
+        if (!request.headers.get('authorization')) return new Response(null, { status: 403 })
+      }
+    `)
+    expect(analysis.requiresRuntime).toBe(true)
+    expect(analysis.matcher).toBe('/admin')
+  })
+
+  it.each([
+    ['inside a function', `function widen() { config.matcher = '/b' }`],
+    ['beside a shadowing parameter', `function helper(config) {}\nconfig.matcher = '/b'`],
+    ['after a shadowing block', `{ const config = 1 }\nextend(config)`],
+    ['in a parameter default', `function widen(value = config) { const config = 1 }`],
+    ['as a computed key', `const value = other[config]`],
+    ['as a shorthand property', `extend({ config })`],
+  ])('omits a matcher whose config is referenced %s', (_, reference) => {
+    const analysis = analyzeProxySource(
+      `export const config = { matcher: '/a' }\n${reference}\n${proxyWith(onPath)}`,
+    )
+    expect(analysis.requiresRuntime).toBe(true)
+    expect(analysis.matcher).toBeUndefined()
   })
 
   it('buildProxyManifest omits bundlePath for static proxies', () => {

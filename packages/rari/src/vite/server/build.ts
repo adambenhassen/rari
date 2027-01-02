@@ -717,11 +717,9 @@ export class ServerComponentBuilder {
 
   private async emitProxyManifest(serverOutDir: string): Promise<void> {
     const proxyManifestPath = path.join(serverOutDir, PROXY_MANIFEST_FILE)
-    const proxyEntries = [...this.serverComponents.entries()].filter(([filePath]) =>
-      PROXY_FILE_REGEX.test(path.basename(filePath)),
+    const proxyEntry = [...this.serverComponents.entries()].find(([filePath]) =>
+      this.isProxyEntry(filePath),
     )
-    const proxyEntry =
-      proxyEntries.find(([filePath]) => this.isProxyEntry(filePath)) ?? proxyEntries.at(0)
 
     if (proxyEntry == null) {
       try {

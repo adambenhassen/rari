@@ -29,6 +29,7 @@ vi.mock('@rari/vite/server/rsc-vite-build', () => ({
 }))
 
 describe('proxy manifest from a server build', () => {
+  const manifestFile = 'dist/server/proxy.json'
   let root: string
 
   beforeEach(() => {
@@ -44,12 +45,16 @@ describe('proxy manifest from a server build', () => {
     fs.writeFileSync(path.join(root, file), code)
   }
 
-  async function buildManifest(): Promise<unknown> {
+  async function build() {
     const builder = new ServerComponentBuilder(root)
     builder.setViteBuilder(castMock({}))
     scanDirectory(path.join(root, 'src'), builder)
     await builder.buildServerComponents()
-    return JSON.parse(fs.readFileSync(path.join(root, 'dist/server/proxy.json'), 'utf-8'))
+  }
+
+  async function buildManifest(): Promise<unknown> {
+    await build()
+    return JSON.parse(fs.readFileSync(path.join(root, manifestFile), 'utf-8'))
   }
 
   it.each([
@@ -62,6 +67,17 @@ describe('proxy manifest from a server build', () => {
 
     expect(manifest).toMatchObject({ proxyFile: 'src/proxy.ts', requiresRuntime: true, rules: [] })
     expect(manifest).toHaveProperty('bundlePath')
+  })
+
+  it('emits no manifest for a nested helper named proxy', async () => {
+    write(
+      'src/lib/proxy.ts',
+      `export default function offline() { return new Response('Offline', { status: 503 }) }`,
+    )
+
+    await build()
+
+    expect(fs.existsSync(path.join(root, manifestFile))).toBe(false)
   })
 
   it('prefers src/proxy over another file of that name', async () => {

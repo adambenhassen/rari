@@ -3,8 +3,17 @@ import type { ESTree } from 'vite-plus'
 import type { ProxyManifest, ProxyRule } from '@/proxy/http/types'
 import { parseSync, Visitor } from 'vite-plus'
 
-// A proxy is skipped at runtime only when every node of its module is one this file
-// understands. Anything else, known to matter or not, sends the request to the proxy.
+// A proxy is skipped at runtime only when this file understands every node of its module.
+// Rules also match other slash spellings of a source, so a proxy that the patterns below
+// keep at runtime stays there, however its nodes read.
+
+const RUNTIME_MARKER_REGEX =
+  /\.cookies\b|\.headers\b|\.searchParams\b|\.geo\b|\.ip\b|\bwaitUntil\b|\bfetch\s*\(|RariResponse\.json\b|\.startsWith\s*\(|\.includes\s*\(|\.endsWith\s*\(|\bawait\b|`[^`]*\$\{/
+const REDIRECT_OR_REWRITE_CALL_REGEX = /RariResponse\.(?:redirect|rewrite)\s*\(/
+const IF_ACTION_REGEX =
+  /if\s*\(([^)]+)\)(?:\s*\{)?\s+return\s+RariResponse\.(?:redirect|rewrite)\(\s*new\s+URL\(\s*(['"`])[^'"`]+\2\s*,[^)]+\)(?:\s*,\s*\d+)?\s*\)/g
+const PATH_EQUALITY_CLAUSE_REGEX =
+  /^(?:(request\.rariUrl\.pathname|pathname|normalizedPath)\s*===?\s*(['"`])[^'"`]+\2|(['"`])[^'"`]+\3\s*===?\s*(request\.rariUrl\.pathname|pathname|normalizedPath))$/
 
 type Matcher = string | string[]
 
@@ -179,15 +188,109 @@ function findMatcherProperty(
   return matcher
 }
 
-/** Whether the module has `name` in more places than the `expected` ones that define it. */
-function isNamedElsewhere(program: ESTree.Program, name: string, expected: number): boolean {
+function bindsName(pattern: ESTree.Node, name: string): boolean {
+  if (pattern.type === 'Identifier') return pattern.name === name
+  if (pattern.type === 'AssignmentPattern') return bindsName(pattern.left, name)
+  if (pattern.type === 'RestElement') return bindsName(pattern.argument, name)
+  if (pattern.type === 'ArrayPattern')
+    return pattern.elements.some(element => element != null && bindsName(element, name))
+  if (pattern.type !== 'ObjectPattern') return false
+  return pattern.properties.some(property =>
+    bindsName(property.type === 'RestElement' ? property : property.value, name),
+  )
+}
+
+/** Whether a statement of the block declares its own `name`. */
+function declaresName(block: ESTree.BlockStatement, name: string): boolean {
+  return block.body.some(statement => {
+    if (statement.type === 'VariableDeclaration') {
+      return (
+        statement.kind !== 'var' && statement.declarations.some(({ id }) => bindsName(id, name))
+      )
+    }
+    return (
+      (statement.type === 'FunctionDeclaration' || statement.type === 'ClassDeclaration') &&
+      statement.id?.name === name
+    )
+  })
+}
+
+/**
+ * Whether the module refers to its binding of `name` in more places than the `expected`
+ * ones that define it. Properties, types and locals of the same name are not references.
+ */
+function isReferencedElsewhere(program: ESTree.Program, name: string, expected: number): boolean {
   const places = new Set<number>()
+  const propertyNames = new Set<number>()
+  // Ranges in which `name` means something else.
+  const excluded: ESTree.Span[] = []
+  const functionBodies: ESTree.Span[] = []
+
+  const exclude = (node: ESTree.Span) => {
+    excluded.push(node)
+  }
+  const enterFunction = (node: ESTree.Function | ESTree.ArrowFunctionExpression) => {
+    const ownName = node.type === 'FunctionExpression' && node.id?.name === name
+    if (ownName || node.params.some(param => bindsName(param, name))) exclude(node)
+    if (node.body != null) functionBodies.push(node.body)
+  }
+  const exitFunction = () => {
+    functionBodies.pop()
+  }
+  const enterLoop = (node: ESTree.ForInStatement | ESTree.ForOfStatement) => {
+    const { left } = node
+    if (left.type !== 'VariableDeclaration' || left.kind === 'var') return
+    if (left.declarations.some(({ id }) => bindsName(id, name))) exclude(node)
+  }
+  const skipKey = (node: { computed: boolean; key: ESTree.Span }) => {
+    if (!node.computed) propertyNames.add(node.key.start)
+  }
+
   new Visitor({
-    Identifier(node) {
+    'Identifier': node => {
       if (node.name === name) places.add(node.start)
     },
+    'MemberExpression': node => {
+      if (!node.computed) propertyNames.add(node.property.start)
+    },
+    'Property': node => {
+      // A shorthand key is also the reference.
+      if (!node.shorthand) skipKey(node)
+    },
+    'PropertyDefinition': skipKey,
+    'MethodDefinition': skipKey,
+    'FunctionDeclaration': enterFunction,
+    'FunctionExpression': enterFunction,
+    'ArrowFunctionExpression': enterFunction,
+    'FunctionDeclaration:exit': exitFunction,
+    'FunctionExpression:exit': exitFunction,
+    'ArrowFunctionExpression:exit': exitFunction,
+    'BlockStatement': node => {
+      if (declaresName(node, name)) exclude(node)
+    },
+    'VariableDeclaration': node => {
+      // `var` is local to the whole body of its function.
+      const body = functionBodies.at(-1)
+      if (node.kind !== 'var' || body == null) return
+      if (node.declarations.some(({ id }) => bindsName(id, name))) exclude(body)
+    },
+    'CatchClause': node => {
+      if (node.param != null && bindsName(node.param, name)) exclude(node)
+    },
+    'ForInStatement': enterLoop,
+    'ForOfStatement': enterLoop,
+    'TSTypeAnnotation': exclude,
+    'TSTypeAliasDeclaration': exclude,
+    'TSInterfaceDeclaration': exclude,
+    'TSDeclareFunction': exclude,
   }).visit(program)
-  return places.size > expected
+
+  const references = [...places].filter(
+    place =>
+      !propertyNames.has(place) &&
+      !excluded.some(range => place >= range.start && place < range.end),
+  )
+  return references.length > expected
 }
 
 function readConfigMatcher(program: ESTree.Program): MatcherRead {
@@ -206,14 +309,14 @@ function readConfigMatcher(program: ESTree.Program): MatcherRead {
   if (property === null) return { readable: false }
 
   // Code that names the config can change its matcher.
-  if (isNamedElsewhere(program, 'config', 1)) return { readable: false }
+  if (isReferencedElsewhere(program, 'config', 1)) return { readable: false }
 
   const value = property.shorthand
     ? program.body.map(entry => constInitializer(entry, 'matcher')).find(init => init != null)
     : property.value
   const matcher = value == null ? null : readMatcherValue(value)
   // An array bound to its own name can also be changed through that name.
-  if (property.shorthand && Array.isArray(matcher) && isNamedElsewhere(program, 'matcher', 2))
+  if (property.shorthand && Array.isArray(matcher) && isReferencedElsewhere(program, 'matcher', 2))
     return { readable: false }
   return matcher == null ? { readable: false } : { readable: true, matcher }
 }
@@ -525,6 +628,23 @@ function readStatement(
   return statement.declaration != null && readDeclaration(statement.declaration, true, scope)
 }
 
+/** Whether the condition compares one pathname name with string literals. */
+function isKnownCondition(condition: string): boolean {
+  if (condition.includes('&&')) return false
+  const names = condition.split('||').map(clause => {
+    const match = PATH_EQUALITY_CLAUSE_REGEX.exec(clause.trim())
+    return match == null ? null : match[1] || match[4]
+  })
+  return names.every(name => name != null && name === names[0])
+}
+
+function keepsRuntime(code: string): boolean {
+  if (RUNTIME_MARKER_REGEX.test(code)) return true
+  if (!REDIRECT_OR_REWRITE_CALL_REGEX.test(code)) return false
+  const conditions = Array.from(code.matchAll(IF_ACTION_REGEX), match => match[1])
+  return conditions.length === 0 || !conditions.every(isKnownCondition)
+}
+
 /** The rules that do everything the module's proxy does, or `null` if there are none. */
 function readStaticRules(program: ESTree.Program): ProxyRule[] | null {
   const scope: ModuleScope = {
@@ -543,7 +663,7 @@ export function analyzeProxySource(code: string, fileName: string = 'proxy.ts'):
   if (errors.length > 0) return { requiresRuntime: true, rules: [] }
 
   const config = readConfigMatcher(program)
-  const rules = config.readable ? readStaticRules(program) : null
+  const rules = config.readable && !keepsRuntime(code) ? readStaticRules(program) : null
 
   return {
     requiresRuntime: rules == null,
