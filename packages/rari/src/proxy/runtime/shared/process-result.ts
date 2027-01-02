@@ -17,7 +17,7 @@ export function checkForRewrite(result: ResponseLike | null): SimpleProxyResult 
 
   const rewriteHeader = result.headers?.get?.('x-rari-proxy-rewrite')
 
-  if (rewriteHeader != null && rewriteHeader !== '') {
+  if (rewriteHeader != null) {
     // The server needs this to decide whether the rewritten request may use its caches.
     const cacheControl = result.headers?.get?.('cache-control')
     return {
@@ -64,6 +64,8 @@ export async function handleDirectResponse(result: ResponseLike): Promise<Simple
   const headers = collectAllHeaders(result.headers)
   applyResponseCookies(result, headers)
 
+  // The proxy's status stands when its body is lost, so a block stays a block, but nothing may
+  // keep that response.
   let body: string | undefined
   try {
     if (result.text && typeof result.text === 'function') {
@@ -72,9 +74,11 @@ export async function handleDirectResponse(result: ResponseLike): Promise<Simple
       body = result.body
     } else if (result.body != null) {
       console.warn('[rari] Proxy: Response body is not extractable as text')
+      headers['cache-control'] = 'no-store'
     }
   } catch (error) {
     console.error('[rari] Proxy: Failed to extract response body:', error)
+    headers['cache-control'] = 'no-store'
   }
 
   return {
@@ -87,8 +91,10 @@ export async function handleDirectResponse(result: ResponseLike): Promise<Simple
   }
 }
 
-export async function processProxyResult(result: ResponseLike | null): Promise<SimpleProxyResult> {
-  if (!result) return { continue: true }
+export async function processProxyResult(
+  result: ResponseLike | null | undefined,
+): Promise<SimpleProxyResult> {
+  if (result === null || result === undefined) return { continue: true }
 
   const rewriteResult = checkForRewrite(result)
 
@@ -104,5 +110,10 @@ export async function processProxyResult(result: ResponseLike | null): Promise<S
 
   if (result.status != null) return handleDirectResponse(result)
 
-  return { continue: true }
+  // The keys alone: the values may hold what must not be logged.
+  const returned =
+    typeof result === 'object'
+      ? `object with keys [${Object.keys(result).join(', ')}]`
+      : typeof result
+  throw new Error(`proxy returned a value that is not a response: ${returned}`)
 }

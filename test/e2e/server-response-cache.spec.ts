@@ -77,6 +77,45 @@ for (const accept of ['text/html', 'text/x-component']) {
 }
 
 for (const accept of ['text/html', 'text/x-component']) {
+  test(`a failed proxy run stays out of the shared caches for ${accept}`, async ({ request }) => {
+    // A fresh query gives each run its own cache entry.
+    const path = `/proxy-p?run=${crypto.randomUUID()}`
+    const get = async (failing: boolean) => {
+      const response = await request.get(path, {
+        headers: { Accept: accept, ...(failing ? { 'x-proxy-throw': '1' } : {}) },
+      })
+      expect(response.status()).toBe(200)
+      expect(response.headers()['content-type']).toContain(accept)
+      const marker = /proxy-render-[\da-f-]{36}/.exec(await response.text())?.[0]
+      expect(marker).toBeDefined()
+      return { marker, headers: response.headers() }
+    }
+    const getFailed = async () => {
+      const response = await get(true)
+      expect(response.headers['cache-control']).toBe('no-store')
+      expect(response.headers['x-cache']).not.toBe('HIT')
+      return response.marker
+    }
+
+    const first = await getFailed()
+    const second = await getFailed()
+    expect(second).not.toBe(first)
+
+    const unmarked = await get(false)
+    expect([first, second]).not.toContain(unmarked.marker)
+    const stored = await get(false)
+    expect(stored.headers['x-cache']).toBe('HIT')
+    expect(stored.marker).toBe(unmarked.marker)
+
+    expect(await getFailed()).not.toBe(unmarked.marker)
+
+    const afterFailed = await get(false)
+    expect(afterFailed.headers['x-cache']).toBe('HIT')
+    expect(afterFailed.marker).toBe(unmarked.marker)
+  })
+}
+
+for (const accept of ['text/html', 'text/x-component']) {
   test(`a marked proxy rewrite stays out of the shared caches for ${accept}`, async ({
     request,
   }) => {

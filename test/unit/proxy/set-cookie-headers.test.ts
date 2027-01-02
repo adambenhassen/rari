@@ -107,6 +107,14 @@ describe('proxy rewrite results', () => {
 
     expect(result.responseHeaders).toBeUndefined()
   })
+
+  // The server refuses the empty target and renders the request as a failed run.
+  it('hands an empty target to the server', async () => {
+    expect(await processProxyResult(RariResponse.rewrite(''))).toMatchObject({
+      continue: false,
+      rewrite: '',
+    })
+  })
 })
 
 describe('appended proxy Cache-Control fields', () => {

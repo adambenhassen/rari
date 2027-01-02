@@ -29,6 +29,9 @@ export function proxy(request: RariRequest) {
   while (Date.now() < deadline) {
     // Busy on purpose: the isolate must not answer the heal probe.
   }
+  if (request.headers.get('x-proxy-throw') === '1') {
+    throw new Error('fixture proxy failure')
+  }
   if (new URL(request.url).pathname === '/old') {
     return RariResponse.redirect(new URL('/new', request.url))
   }

@@ -69,10 +69,11 @@ export async function initializeProxyExecutor(proxyModulePath: string, rariReque
           }
 
           // oxlint-disable-next-line typescript/no-unsafe-type-assertion proxy modules return Response-like objects
-          return await processProxyResult(result as ResponseLike | null)
+          return await processProxyResult(result as ResponseLike | null | undefined)
         } catch (error) {
+          // The server treats a rejection as a failed run and keeps the render out of its caches.
           console.error('[rari] Proxy: Proxy execution error:', error)
-          return { continue: true }
+          throw error
         }
       },
     )
